@@ -8,6 +8,7 @@ import type { ConferenceCategory } from "@/src/types/api";
 interface ConferenceCardProps {
   conference: Conference;
   categoryLabel?: string;
+  detailHref?: string;
   comparisonSelected?: boolean;
   comparisonDisabled?: boolean;
   onToggleComparison?: (conference: Conference) => void;
@@ -20,6 +21,7 @@ interface ConferenceCardProps {
 export default function ConferenceCard({
   conference,
   categoryLabel,
+  detailHref = `/conference/${conference.id}`,
   comparisonSelected = false,
   comparisonDisabled = false,
   onToggleComparison,
@@ -48,7 +50,7 @@ export default function ConferenceCard({
       ) : null}
       <h2>
         {recommendation
-          ? <Link href={`/conference/${conference.id}`}>{conference.title}</Link>
+          ? <Link href={detailHref}>{conference.title}</Link>
           : conference.title}
       </h2>
       <div className="card-meta"><span>{location}</span><span>{formatConferenceDateRange(conference.start_date, conference.end_date)}</span></div>
@@ -88,7 +90,7 @@ export default function ConferenceCard({
         <span className="card-dates">Conference dates</span>
         <div className="card-actions">
           <SaveConferenceButton conferenceId={conference.id} title={conference.title} />
-          <Link className="text-link" href={`/conference/${conference.id}`}>View details <span aria-hidden="true">→</span></Link>
+          <Link className="text-link" href={detailHref}>View details <span aria-hidden="true">→</span></Link>
         </div>
       </div>
     </article>

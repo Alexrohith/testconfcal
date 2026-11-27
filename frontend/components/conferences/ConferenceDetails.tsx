@@ -15,6 +15,7 @@ import SaveConferenceButton from "@/components/conferences/SaveConferenceButton"
 import DeadlineReminderControl from "@/components/conferences/DeadlineReminderControl";
 import ConferenceDetailsSkeleton from "@/components/conferences/ConferenceDetailsSkeleton";
 import type { ConferenceDetail } from "@/src/types/api";
+import { getSafeExploreReturnPath } from "@/src/lib/explore/url-state";
 
 function displayDate(date: string | null): string {
   if (!date) return "Not listed";
@@ -26,7 +27,7 @@ function displayVenue(venue: string | null): string {
   return venue?.split(/[;,]/).map((part) => part.trim()).filter(Boolean).join(", ") ?? "";
 }
 
-export default function ConferenceDetails({ id }: { id: string }) {
+export default function ConferenceDetails({ id, returnTo }: { id: string; returnTo?: string }) {
   const [conference, setConference] = useState<ConferenceDetail | null>(null);
   const [retry, setRetry] = useState(0);
   const [loadedRequest, setLoadedRequest] = useState("");
@@ -36,6 +37,7 @@ export default function ConferenceDetails({ id }: { id: string }) {
   const error = failedRequest === requestKey;
   const venue = displayVenue(conference?.venue ?? null);
   const deadlineInfo = conference ? getPaperDeadlineInfo(conference.paper_deadline) : null;
+  const exploreReturnPath = getSafeExploreReturnPath(returnTo);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -56,7 +58,7 @@ export default function ConferenceDetails({ id }: { id: string }) {
 
   return (
     <main className="page-main"><div className="content-width">
-      <p><Link className="text-link" href="/explore">← Back to explore</Link></p>
+      <p><Link className="text-link" href={exploreReturnPath}>← Back to explore</Link></p>
       {loading && !conference ? <ConferenceDetailsSkeleton /> : error && !conference ? (
         <div className="state-panel" role="alert"><h2>We couldn’t load conference details.</h2><p>Check your connection, then try again. The conference may also have been removed.</p><button className="button-primary" type="button" onClick={() => setRetry((value) => value + 1)}>Try again</button></div>
       ) : !conference ? (

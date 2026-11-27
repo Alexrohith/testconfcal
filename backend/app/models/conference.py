@@ -18,8 +18,24 @@ from sqlalchemy import (
 from app.database import Base
 
 
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Uuid(as_uuid=True), primary_key=True)
+    email = Column(String(255), nullable=False, unique=True)
+    name = Column(String(255))
+    avatar_url = Column(Text)
+    created_at = Column(
+        DateTime(timezone=False),
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
 class Conference(Base):
     __tablename__ = "conferences"
+    __table_args__ = (
+        UniqueConstraint("source", "event_id", name="uq_conferences_source_event_id"),
+    )
 
     id = Column(Integer, primary_key=True)
 
@@ -50,6 +66,167 @@ class Conference(Base):
     ieee_detail_url = Column(Text)
 
     last_verified = Column(Date)
+    created_at = Column(
+        DateTime(timezone=False),
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    updated_at = Column(
+        DateTime(timezone=False),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class UserEmailPreference(Base):
+    __tablename__ = "user_email_preferences"
+
+    user_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    daily_deadline_digest_enabled = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("FALSE"),
+    )
+    weekly_new_conference_digest_enabled = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("FALSE"),
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class EmailDigestDelivery(Base):
+    __tablename__ = "email_digest_deliveries"
+    __table_args__ = (
+        CheckConstraint(
+            "stream_type IN ('daily_deadline', 'weekly_new_conference')",
+            name="ck_email_digest_deliveries_stream_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'sent', 'failed')",
+            name="ck_email_digest_deliveries_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_email_digest_deliveries_attempt_count",
+        ),
+        CheckConstraint(
+            "last_error_category IS NULL OR last_error_category IN "
+            "('transient', 'rate_limited', 'permanent', 'unknown')",
+            name="ck_email_digest_deliveries_error_category",
+        ),
+        CheckConstraint(
+            "(status = 'processing' AND claim_token IS NOT NULL "
+            "AND claim_expires_at IS NOT NULL) OR "
+            "(status <> 'processing' AND claim_token IS NULL "
+            "AND claim_expires_at IS NULL)",
+            name="ck_email_digest_deliveries_claim_state",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "stream_type",
+            "logical_key",
+            name="uq_email_digest_deliveries_logical_key",
+        ),
+        Index(
+            "ix_email_digest_deliveries_status_retry",
+            "status",
+            "next_attempt_at",
+            "claim_expires_at",
+        ),
+    )
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    user_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    stream_type = Column(String(40), nullable=False)
+    logical_key = Column(String(255), nullable=False)
+    status = Column(String(16), nullable=False, default="pending", server_default=text("'pending'"))
+    attempt_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    claim_token = Column(Uuid(as_uuid=True))
+    claimed_at = Column(DateTime(timezone=True))
+    claim_expires_at = Column(DateTime(timezone=True))
+    first_attempt_at = Column(DateTime(timezone=True))
+    next_attempt_at = Column(DateTime(timezone=True))
+    sent_at = Column(DateTime(timezone=True))
+    retry_payload_encrypted = Column(Text)
+    provider_message_id = Column(String(255))
+    last_error_code = Column(String(100))
+    last_error_category = Column(String(40))
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class EmailUnsubscribeToken(Base):
+    __tablename__ = "email_unsubscribe_tokens"
+    __table_args__ = (
+        CheckConstraint(
+            "stream_type IN ('daily_deadline_digest', 'weekly_new_conference_digest')",
+            name="ck_email_unsubscribe_tokens_stream_type",
+        ),
+        CheckConstraint(
+            "length(token_hash) = 64",
+            name="ck_email_unsubscribe_tokens_hash_length",
+        ),
+        UniqueConstraint("token_hash", name="uq_email_unsubscribe_tokens_hash"),
+        Index(
+            "ix_email_unsubscribe_tokens_user_stream",
+            "user_id",
+            "stream_type",
+            "revoked_at",
+        ),
+    )
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    user_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    stream_type = Column(String(40), nullable=False)
+    token_hash = Column(String(64), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True))
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
 
 
 class DeadlineReminder(Base):

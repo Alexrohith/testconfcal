@@ -3,9 +3,16 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { getCategories, getConference, getConferenceCountries, getConferences } from "@/src/lib/api";
-import type { Category, Conference, ConferenceDetail, ConferenceQuery, ConferenceResponse } from "@/src/types/api";
+import type { Category, Conference, ConferenceDetail, ConferenceResponse } from "@/src/types/api";
 import ConferenceCard from "@/components/conferences/ConferenceCard";
 import ConferenceSkeleton from "@/components/conferences/ConferenceSkeleton";
+import {
+  buildConferenceDetailHref,
+  MAX_COMPARISON_CONFERENCES,
+  parseComparisonIds,
+  readExploreUrlState,
+  writeComparisonIds,
+} from "@/src/lib/explore/url-state";
 import { format } from "date-fns";
 import {
   dateFromDateOnly,
@@ -15,34 +22,11 @@ import {
 } from "@/src/lib/calendar";
 
 const PAGE_SIZE = 20;
-const MAX_COMPARISON_CONFERENCES = 3;
 
 type ComparisonDetailState =
   | { status: "loading" }
   | { status: "loaded"; conference: ConferenceDetail }
   | { status: "error" };
-
-function parseComparisonIds(value: string | null): number[] {
-  if (!value) return [];
-  const ids: number[] = [];
-  const seen = new Set<number>();
-
-  for (const item of value.split(",")) {
-    const normalized = item.trim();
-    if (!/^\d+$/.test(normalized)) continue;
-    const id = Number(normalized);
-    if (!Number.isSafeInteger(id) || id < 1 || seen.has(id)) continue;
-    seen.add(id);
-    ids.push(id);
-    if (ids.length === MAX_COMPARISON_CONFERENCES) break;
-  }
-  return ids;
-}
-
-function writeComparisonIds(params: URLSearchParams, ids: number[]): void {
-  if (ids.length > 0) params.set("compare", ids.join(","));
-  else params.delete("compare");
-}
 
 function displayDetailDate(value: string | null): string {
   if (!value) return "Not listed";
@@ -256,10 +240,6 @@ function ComparisonDialog({
   );
 }
 
-function deadlineFilter(value: string | null): ConferenceQuery["deadline"] {
-  return value === "upcoming" || value === "7days" || value === "passed" || value === "none" ? value : undefined;
-}
-
 function compareConferenceDeadlines(left: Conference, right: Conference): number {
   const leftDays = left.days_until_deadline;
   const rightDays = right.days_until_deadline;
@@ -276,10 +256,8 @@ export default function ExploreBrowser() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryString = searchParams.toString();
-  const comparisonIds = parseComparisonIds(searchParams.get("compare"));
-  const listingParams = new URLSearchParams(queryString);
-  listingParams.delete("compare");
-  const listingQueryString = listingParams.toString();
+  const urlState = readExploreUrlState(queryString);
+  const { comparisonIds, listingQueryString } = urlState;
   const [categories, setCategories] = useState<Category[]>([]);
   const [countries, setCountries] = useState<string[]>([]);
   const [countriesLoaded, setCountriesLoaded] = useState(false);
@@ -291,11 +269,12 @@ export default function ExploreBrowser() {
   const [failedRequest, setFailedRequest] = useState("");
   const [comparisonOpen, setComparisonOpen] = useState(false);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const compareButtonRef = useRef<HTMLButtonElement>(null);
   const comparisonBarRef = useRef<HTMLElement>(null);
-  const currentCategory = searchParams.get("category") ?? "";
-  const currentDeadline = searchParams.get("deadline") ?? "";
-  const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
+  const currentCategory = urlState.category;
+  const currentDeadline = urlState.deadline ?? "";
+  const page = urlState.page;
   const requestKey = `${listingQueryString}#${retry}`;
   const loading = loadedRequest !== requestKey;
   const error = failedRequest === requestKey;
@@ -320,24 +299,60 @@ export default function ExploreBrowser() {
     return () => controller.abort();
   }, [retry]);
 
+  useEffect(() => {
+    if (searchTimer.current) {
+      clearTimeout(searchTimer.current);
+      searchTimer.current = null;
+    }
+
+    if (urlState.canonicalQueryString !== queryString) {
+      const suffix = urlState.canonicalQueryString;
+      router.replace(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    }
+  }, [queryString, router, urlState.canonicalQueryString]);
+
   function debounceFilter(value: string) {
-    const timerRef = searchTimer;
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      const params = new URLSearchParams(window.location.search);
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    searchTimer.current = setTimeout(() => {
+      searchTimer.current = null;
+      const params = new URLSearchParams(
+        readExploreUrlState(window.location.search).canonicalQueryString,
+      );
       const nextValue = value.trim();
       if (nextValue) params.set("search", nextValue);
       else params.delete("search");
       params.delete("page");
       const suffix = params.toString();
-      const currentSuffix = window.location.search.replace(/^\?/, "");
-      if (suffix !== currentSuffix) router.replace(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+      const currentSuffix = readExploreUrlState(window.location.search).canonicalQueryString;
+      if (suffix !== currentSuffix) {
+        router.push(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+      }
     }, 350);
   }
 
   useEffect(() => () => {
     if (searchTimer.current) clearTimeout(searchTimer.current);
   }, []);
+
+  function currentExploreParams(includeSearchDraft = false): URLSearchParams {
+    const params = new URLSearchParams(
+      readExploreUrlState(window.location.search).canonicalQueryString,
+    );
+    if (includeSearchDraft) {
+      const search = searchInputRef.current?.value.trim() ?? "";
+      if (search) params.set("search", search);
+      else params.delete("search");
+    }
+    return params;
+  }
+
+  function navigateToExplore(params: URLSearchParams, replace = false) {
+    const suffix = params.toString();
+    const href = `/explore${suffix ? `?${suffix}` : ""}`;
+    if (suffix === readExploreUrlState(window.location.search).canonicalQueryString) return;
+    if (replace) router.replace(href, { scroll: false });
+    else router.push(href, { scroll: false });
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -346,8 +361,8 @@ export default function ExploreBrowser() {
       search: params.get("search") || undefined,
       country: params.get("country") || undefined,
       category: params.get("category") || undefined,
-      deadline: deadlineFilter(params.get("deadline")),
-      page: Math.max(1, Number(params.get("page") ?? "1") || 1),
+      deadline: urlState.deadline,
+      page,
       limit: PAGE_SIZE,
     }, controller.signal)
       .then((response) => {
@@ -362,44 +377,48 @@ export default function ExploreBrowser() {
         }
       });
     return () => controller.abort();
-  }, [listingQueryString, retry, requestKey]);
+  }, [listingQueryString, page, requestKey, retry, urlState.deadline]);
 
   function updateFilter(key: string, value: string) {
-    const params = new URLSearchParams(window.location.search);
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+    const params = currentExploreParams(true);
     if (value) params.set(key, value);
     else params.delete(key);
     params.delete("page");
-    const suffix = params.toString();
-    router.push(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    navigateToExplore(params);
   }
 
   function goToPage(nextPage: number) {
-    const params = new URLSearchParams(window.location.search);
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+    const params = currentExploreParams(true);
     if (nextPage > 1) params.set("page", String(nextPage));
     else params.delete("page");
-    const suffix = params.toString();
-    router.push(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    navigateToExplore(params);
   }
 
   function clearFilters() {
     if (searchTimer.current) clearTimeout(searchTimer.current);
-    const params = new URLSearchParams(window.location.search);
+    searchTimer.current = null;
+    if (searchInputRef.current) searchInputRef.current.value = "";
+    const params = currentExploreParams();
     for (const key of ["search", "country", "category", "deadline", "page"]) {
       params.delete(key);
     }
-    const suffix = params.toString();
-    router.push(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    navigateToExplore(params);
   }
 
   function updateComparisonSelection(ids: number[]) {
-    const params = new URLSearchParams(window.location.search);
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+    const params = currentExploreParams(true);
     writeComparisonIds(params, ids);
-    const suffix = params.toString();
-    router.replace(`/explore${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    navigateToExplore(params, true);
   }
 
   function currentComparisonIds(): number[] {
-    return parseComparisonIds(new URLSearchParams(window.location.search).get("compare"));
+    return readExploreUrlState(window.location.search).comparisonIds;
   }
 
   function toggleComparison(conference: Conference) {
@@ -423,6 +442,7 @@ export default function ExploreBrowser() {
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const categoryLabel = categories.find((category) => category.name === currentCategory)?.display_name;
   const visibleConferenceNames = new Map(conferences.map((conference) => [conference.id, conference.title]));
+  const exploreHref = `/explore${urlState.canonicalQueryString ? `?${urlState.canonicalQueryString}` : ""}`;
 
   return (
     <main className="page-main">
@@ -431,13 +451,13 @@ export default function ExploreBrowser() {
           <div><div className="eyebrow">Conference discovery</div><h1>Explore conferences</h1><p>Search real conference listings and narrow the field by research area, location, and paper deadline.</p></div>
         </div>
         <section className="filters" aria-label="Conference filters">
-          <label><span className="field-label">Search</span><input key={searchParams.get("search") ?? "search-empty"} className="field-control" type="search" placeholder="Title or research topic" defaultValue={searchParams.get("search") ?? ""} onChange={(event) => debounceFilter(event.target.value)} /></label>
+          <label><span className="field-label">Search</span><input key={queryString} ref={searchInputRef} className="field-control" type="search" placeholder="Title or research topic" defaultValue={urlState.search} onChange={(event) => debounceFilter(event.target.value)} /></label>
           <label><span className="field-label">Research area</span><select className="field-control" value={currentCategory} onChange={(event) => updateFilter("category", event.target.value)}><option value="">All categories</option>{categories.map((category) => <option key={category.id} value={category.name}>{category.display_name}</option>)}</select></label>
           <label>
             <span className="field-label">Country</span>
             <select
               className="field-control"
-              value={searchParams.get("country") ?? ""}
+              value={urlState.country}
               onChange={(event) => updateFilter("country", event.target.value)}
               disabled={!countriesLoaded && !countryError}
             >
@@ -531,6 +551,7 @@ export default function ExploreBrowser() {
                 key={conference.id}
                 conference={conference}
                 categoryLabel={categoryLabel}
+                detailHref={buildConferenceDetailHref(conference.id, exploreHref)}
                 comparisonSelected={comparisonIds.includes(conference.id)}
                 comparisonDisabled={comparisonIds.length >= MAX_COMPARISON_CONFERENCES}
                 onToggleComparison={toggleComparison}
@@ -546,6 +567,7 @@ export default function ExploreBrowser() {
                 key={conference.id}
                 conference={conference}
                 categoryLabel={categoryLabel}
+                detailHref={buildConferenceDetailHref(conference.id, exploreHref)}
                 comparisonSelected={comparisonIds.includes(conference.id)}
                 comparisonDisabled={comparisonIds.length >= MAX_COMPARISON_CONFERENCES}
                 onToggleComparison={toggleComparison}

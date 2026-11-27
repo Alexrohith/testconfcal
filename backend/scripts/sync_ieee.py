@@ -1,16 +1,18 @@
 import argparse
 import math
 import os
+import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Lock, local
+from uuid import uuid4
 
 import requests
 from sqlalchemy import text
-from dotenv import load_dotenv
 
+from app.config import get_setting
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = BACKEND_DIR.parent
@@ -22,8 +24,7 @@ MAX_DETAIL_WORKERS = 10
 DEFAULT_DETAIL_DELAY_SECONDS = 0.2
 SOURCE = "IEEE"
 ADVISORY_LOCK_KEY = 0x434F4E4643414C
-
-load_dotenv(BACKEND_DIR / ".env")
+LOCK_CONTENDED_EXIT_CODE = 75
 
 sys.path.insert(0, str(REPOSITORY_ROOT))
 from scripts.import_conferences import sync
@@ -47,8 +48,19 @@ CATEGORIES = {
     "embedded_systems": "embedded systems",
 }
 
+
+class SyncCancelled(Exception):
+    def __init__(self, signal_number):
+        super().__init__(f"Sync cancelled by signal {signal_number}.")
+        self.signal_number = signal_number
+
+
+def _handle_sigterm(signal_number, _frame):
+    raise SyncCancelled(signal_number)
+
+
 def api_key_from_env():
-    return os.getenv("IEEE_API_KEY")
+    return get_setting("IEEE_API_KEY") or None
 
 
 def request_headers():
@@ -190,11 +202,18 @@ def empty_stats():
 
 
 def safe_error_message(error):
-    message = f"{type(error).__name__}: {error}"
-    api_key = api_key_from_env()
-    if api_key:
-        message = message.replace(api_key, "[REDACTED]")
-    return message[:4000]
+    status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        response = getattr(error, "response", None)
+        status_code = getattr(response, "status_code", None)
+    error_category = type(error).__name__
+    if (
+        isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and 100 <= status_code <= 599
+    ):
+        return f"{error_category}: http_status={status_code}"
+    return error_category
 
 
 def detail_settings():
@@ -272,8 +291,8 @@ def fetch_and_normalize_details(records, workers, delay_seconds):
                 except Exception as exc:
                     failed_by_index[index] = event_id
                     print(
-                        f"Details failed for event_id {event_id}: "
-                        f"{safe_error_message(exc)}"
+                        "Conference details request failed: "
+                        f"error_category={safe_error_message(exc)}"
                     )
     finally:
         for detail_session in sessions:
@@ -290,22 +309,69 @@ def fetch_and_normalize_details(records, workers, delay_seconds):
     return normalized_records, details_fetched, failed_event_ids
 
 
-def create_sync_run():
+def _github_run_identity():
+    raw_run_id = os.getenv("GITHUB_RUN_ID")
+    raw_attempt = os.getenv("GITHUB_RUN_ATTEMPT")
+    if raw_run_id is None and raw_attempt is None:
+        return None, None
+    if raw_run_id is None or raw_attempt is None:
+        raise ValueError("GitHub workflow run identity is incomplete.")
+
+    try:
+        run_id = int(raw_run_id)
+        run_attempt = int(raw_attempt)
+    except ValueError as exc:
+        raise ValueError("GitHub workflow run identity must be numeric.") from exc
+
+    if run_id < 1 or run_attempt < 1:
+        raise ValueError("GitHub workflow run identity must be positive.")
+    return run_id, run_attempt
+
+
+def create_sync_run(github_run_id=None, github_run_attempt=None):
     from app.database import engine
 
     with engine.begin() as connection:
         return connection.execute(text("""
-            INSERT INTO sync_runs (source, status)
-            VALUES (:source, 'running')
+            INSERT INTO sync_runs (
+                source, status, github_run_id, github_run_attempt
+            )
+            VALUES (:source, 'running', :github_run_id, :github_run_attempt)
             RETURNING id
-        """), {"source": SOURCE}).scalar_one()
+        """), {
+            "source": SOURCE,
+            "github_run_id": github_run_id,
+            "github_run_attempt": github_run_attempt,
+        }).scalar_one()
+
+
+def record_lock_contended_run(github_run_id=None, github_run_attempt=None):
+    from app.database import engine
+
+    with engine.begin() as connection:
+        return connection.execute(text("""
+            INSERT INTO sync_runs (
+                source, status, started_at, finished_at,
+                github_run_id, github_run_attempt, error_message
+            )
+            VALUES (
+                :source, 'lock_contended', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+                :github_run_id, :github_run_attempt, :error_message
+            )
+            RETURNING id
+        """), {
+            "source": SOURCE,
+            "github_run_id": github_run_id,
+            "github_run_attempt": github_run_attempt,
+            "error_message": "Another IEEE sync holds the advisory lock.",
+        }).scalar_one()
 
 
 def finish_sync_run(run_id, status, stats, error_message=None):
     from app.database import engine
 
     with engine.begin() as connection:
-        connection.execute(text("""
+        result = connection.execute(text("""
             UPDATE sync_runs
             SET finished_at = CURRENT_TIMESTAMP,
                 status = :status,
@@ -322,11 +388,15 @@ def finish_sync_run(run_id, status, stats, error_message=None):
                 error_message = :error_message
             WHERE id = :run_id
         """), {**stats, "status": status, "error_message": error_message, "run_id": run_id})
+        if result.rowcount != 1:
+            raise RuntimeError(f"Unable to finalize sync run {run_id}.")
 
 
 def sync_once(limit=None, dry_run=False):
     from app.database import engine
 
+    execution_id = uuid4().hex
+    started_at = time.monotonic()
     stats = empty_stats()
     run_id = None
     lock_connection = None
@@ -336,6 +406,7 @@ def sync_once(limit=None, dry_run=False):
     exit_code = 1
 
     try:
+        github_run_id, github_run_attempt = _github_run_identity()
         lock_connection = engine.connect()
         lock_acquired = bool(lock_connection.execute(
             text("SELECT pg_try_advisory_lock(:lock_key)"),
@@ -344,11 +415,26 @@ def sync_once(limit=None, dry_run=False):
         lock_connection.commit()
 
         if not lock_acquired:
-            print("IEEE sync is already running; this run was not started.")
-            return 0
+            try:
+                contention_run_id = record_lock_contended_run(
+                    github_run_id,
+                    github_run_attempt,
+                )
+            except Exception as exc:
+                contention_run_id = None
+                print(
+                    "Unable to record lock contention: "
+                    f"error_category={safe_error_message(exc)}"
+                )
+            print(
+                "IEEE sync lock contention: "
+                f"execution_id={execution_id} run_id={contention_run_id} "
+                f"duration_seconds={time.monotonic() - started_at:.3f} "
+                "outcome=lock_contended errors=0"
+            )
+            return LOCK_CONTENDED_EXIT_CODE
 
-        if not dry_run:
-            run_id = create_sync_run()
+        run_id = create_sync_run(github_run_id, github_run_attempt)
 
         try:
             request_headers()
@@ -383,17 +469,20 @@ def sync_once(limit=None, dry_run=False):
             print(f"Raw records: {raw_record_count}")
             print(f"Unique event IDs: {len(records_by_id)}")
             print(f"Details successfully fetched: {details_fetched}")
-            print(f"Failed event IDs: {failed_event_ids}")
-            if search_errors:
-                print(f"Search categories that failed: {', '.join(search_errors)}")
+            print(f"Failed details: {len(failed_event_ids)}")
+            print(f"Failed search categories: {len(search_errors)}")
 
             if failed_event_ids or search_errors:
                 run_status = "failed"
                 failed_parts = []
                 if search_errors:
-                    failed_parts.append(f"Search failed for: {', '.join(search_errors)}")
+                    failed_parts.append(
+                        f"failed_search_categories={len(search_errors)}"
+                    )
                 if failed_event_ids:
-                    failed_parts.append(f"Detail fetch/normalization failed for: {failed_event_ids}")
+                    failed_parts.append(
+                        f"failed_details={len(failed_event_ids)}"
+                    )
                 error_message = "; ".join(failed_parts)[:4000]
                 if dry_run:
                     sync(normalized_records, dry_run=True)
@@ -416,11 +505,25 @@ def sync_once(limit=None, dry_run=False):
                 if sync_status:
                     run_status = "failed"
                     stats["errors"] = max(stats["errors"], 1)
-                    error_message = "Conference database sync failed; its transaction was rolled back."
+                    error_message = "Conference database sync failed; no conference updates were applied."
                     exit_code = 1
                 else:
-                    run_status = "success"
+                    run_status = "skipped" if dry_run else "success"
                     exit_code = 0
+        except (SyncCancelled, KeyboardInterrupt) as exc:
+            stats["errors"] = max(stats["errors"], 1)
+            run_status = "cancelled"
+            error_message = (
+                f"Sync cancelled by signal {exc.signal_number}."
+                if isinstance(exc, SyncCancelled)
+                else "Sync cancelled by keyboard interrupt."
+            )
+            print(error_message)
+            exit_code = (
+                128 + exc.signal_number
+                if isinstance(exc, SyncCancelled)
+                else 130
+            )
         except Exception as exc:
             stats["errors"] = max(stats["errors"], 1)
             error_message = safe_error_message(exc)
@@ -431,6 +534,26 @@ def sync_once(limit=None, dry_run=False):
         if run_id is not None:
             try:
                 finish_sync_run(run_id, run_status, stats, error_message)
+            except (SyncCancelled, KeyboardInterrupt) as exc:
+                run_status = "cancelled"
+                stats["errors"] = max(stats["errors"], 1)
+                error_message = (
+                    f"Sync cancelled by signal {exc.signal_number}."
+                    if isinstance(exc, SyncCancelled)
+                    else "Sync cancelled by keyboard interrupt."
+                )
+                exit_code = (
+                    128 + exc.signal_number
+                    if isinstance(exc, SyncCancelled)
+                    else 130
+                )
+                try:
+                    finish_sync_run(run_id, run_status, stats, error_message)
+                except Exception as finalize_exc:
+                    print(
+                        "Unable to finalize cancelled sync history: "
+                        f"{safe_error_message(finalize_exc)}"
+                    )
             except Exception as exc:
                 run_status = "failed"
                 stats["errors"] = max(stats["errors"], 1)
@@ -438,23 +561,82 @@ def sync_once(limit=None, dry_run=False):
                 print(f"Unable to finalize sync history: {error_message}")
                 exit_code = 1
 
-        print(f"Sync run status: {run_status}")
-        print(f"Errors: {stats['errors']}")
+        print(
+            "IEEE sync summary: "
+            f"execution_id={execution_id} run_id={run_id} "
+            f"duration_seconds={time.monotonic() - started_at:.3f} "
+            f"outcome={run_status} "
+            f"categories_searched={stats['categories_searched']} "
+            f"raw_records={stats['raw_records']} "
+            f"unique_event_ids={stats['unique_event_ids']} "
+            f"details_fetched={stats['details_fetched']} "
+            f"failed_details={stats['failed_details']} "
+            f"inserted={stats['inserted']} updated={stats['updated']} "
+            f"unchanged={stats['unchanged']} errors={stats['errors']}"
+        )
         return exit_code
+    except (SyncCancelled, KeyboardInterrupt) as exc:
+        cancellation_message = (
+            f"Sync cancelled by signal {exc.signal_number}."
+            if isinstance(exc, SyncCancelled)
+            else "Sync cancelled by keyboard interrupt."
+        )
+        print(
+            "IEEE sync cancelled: "
+            f"execution_id={execution_id} run_id={run_id} "
+            f"duration_seconds={time.monotonic() - started_at:.3f} "
+            "outcome=cancelled"
+        )
+        if run_id is not None:
+            stats["errors"] = max(stats["errors"], 1)
+            try:
+                finish_sync_run(
+                    run_id,
+                    "cancelled",
+                    stats,
+                    cancellation_message,
+                )
+            except Exception as finalize_exc:
+                print(
+                    "Unable to finalize cancelled sync history: "
+                    f"{safe_error_message(finalize_exc)}"
+                )
+        return (
+            128 + exc.signal_number
+            if isinstance(exc, SyncCancelled)
+            else 130
+        )
     except Exception as exc:
-        print(f"Unable to start IEEE sync: {safe_error_message(exc)}")
+        print(
+            "Unable to start IEEE sync: "
+            f"execution_id={execution_id} run_id={run_id} "
+            f"duration_seconds={time.monotonic() - started_at:.3f} "
+            f"error_category={safe_error_message(exc)}"
+        )
         return 1
     finally:
         if lock_connection is not None:
             if lock_acquired:
                 try:
-                    lock_connection.execute(
+                    unlocked = lock_connection.execute(
                         text("SELECT pg_advisory_unlock(:lock_key)"),
                         {"lock_key": ADVISORY_LOCK_KEY},
-                    )
+                    ).scalar_one()
+                    if not unlocked:
+                        raise RuntimeError("PostgreSQL reported the sync lock was not held.")
                     lock_connection.commit()
-                except Exception:
-                    lock_connection.rollback()
+                except Exception as exc:
+                    print(
+                        "Unable to release IEEE sync advisory lock: "
+                        f"{type(exc).__name__}"
+                    )
+                    try:
+                        lock_connection.invalidate(exc)
+                    except Exception as invalidate_exc:
+                        print(
+                            "Unable to invalidate the sync lock connection: "
+                            f"{type(invalidate_exc).__name__}"
+                        )
             lock_connection.close()
 
 
@@ -473,7 +655,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be a positive integer")
-    return sync_once(limit=args.limit, dry_run=args.dry_run)
+
+    previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        return sync_once(limit=args.limit, dry_run=args.dry_run)
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 
 if __name__ == "__main__":

@@ -121,3 +121,19 @@ export interface DeadlineReminder {
 export interface DeadlineRemindersResponse {
   reminders: DeadlineReminder[];
 }
+
+export interface EmailPreferences {
+  daily_deadline_digest_enabled: boolean;
+  weekly_new_conference_digest_enabled: boolean;
+}
+
+export type EmailPreferencesUpdate = Partial<EmailPreferences>;
+
+export type EmailUnsubscribeStatus =
+  | "unsubscribed"
+  | "already_unsubscribed"
+  | "expired_or_invalid";
+
+export interface EmailUnsubscribeResponse {
+  status: EmailUnsubscribeStatus;
+}

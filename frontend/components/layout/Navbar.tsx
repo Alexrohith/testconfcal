@@ -113,7 +113,7 @@ export default function Navbar() {
         setSigningOut(false);
         return;
       }
-      router.replace("/");
+      router.replace("/login");
       router.refresh();
     } catch {
       setSignOutError(true);
@@ -161,6 +161,25 @@ export default function Navbar() {
         items[firstItem ? 0 : items.length - 1].focus();
       });
     }
+  }
+
+  if (pathname === "/email/unsubscribe") {
+    return (
+      <header className="site-header">
+        <nav className="nav-inner" aria-label="Main navigation">
+          <Link className="brand" href="/" aria-label="CONFCal home">
+            <Image
+              className="brand-mark-image"
+              src="/confcal-logo.svg"
+              alt=""
+              width={32}
+              height={32}
+            />
+            <span>CONFCal</span>
+          </Link>
+        </nav>
+      </header>
+    );
   }
 
   return (
@@ -258,6 +277,7 @@ export default function Navbar() {
                       <Link role="menuitem" href="/dashboard" onClick={() => setProfileOpen(false)}>Dashboard</Link>
                       <Link role="menuitem" href="/saved" onClick={() => setProfileOpen(false)}>Saved Conferences</Link>
                       <Link role="menuitem" href="/onboarding" onClick={() => setProfileOpen(false)}>Research Interests</Link>
+                      <Link role="menuitem" href="/settings/email" onClick={() => setProfileOpen(false)}>Email preferences</Link>
                     </div>
                     <div className="nav-profile-footer">
                       <button

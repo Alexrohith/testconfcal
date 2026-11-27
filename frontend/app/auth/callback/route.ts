@@ -1,12 +1,21 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createClient } from "@/src/lib/supabase/server";
+import { getSafeRedirectPath } from "@/src/lib/auth/redirect";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const code = searchParams.get("code");
+  const destination = getSafeRedirectPath(searchParams.get("next"));
+
+  function redirectToLogin() {
+    const loginUrl = new URL("/login", request.url);
+    loginUrl.searchParams.set("error", "oauth");
+    loginUrl.searchParams.set("next", destination);
+    return NextResponse.redirect(loginUrl);
+  }
 
   if (!code || searchParams.has("error")) {
-    return NextResponse.redirect(new URL("/login?error=oauth", request.url));
+    return redirectToLogin();
   }
 
   try {
@@ -14,11 +23,11 @@ export async function GET(request: NextRequest) {
     const { error } = await supabase.auth.exchangeCodeForSession(code);
 
     if (error) {
-      return NextResponse.redirect(new URL("/login?error=oauth", request.url));
+      return redirectToLogin();
     }
 
-    return NextResponse.redirect(new URL("/dashboard", request.url));
+    return NextResponse.redirect(new URL(destination, request.url));
   } catch {
-    return NextResponse.redirect(new URL("/login?error=oauth", request.url));
+    return redirectToLogin();
   }
 }

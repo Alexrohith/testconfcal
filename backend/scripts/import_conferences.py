@@ -1,10 +1,15 @@
 import argparse
 import json
+from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from sqlalchemy import text
+from sqlalchemy import func, literal_column, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.database import engine
+from app.models.conference import Conference
 
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -31,76 +36,187 @@ SOURCE_FIELDS = (
     "last_verified",
 )
 
-UPSERT_CONFERENCE = text("""
-    INSERT INTO conferences (
-        source, event_id, title, start_date, end_date, paper_deadline,
-        city, region, country, venue, scope, about, format, is_virtual,
-        website, event_contact, ieee_region, ieee_detail_url, last_verified
+REQUIRED_FIELDS = ("title", "start_date", "end_date")
+OPTIONAL_TEXT_FIELDS = (
+    "city",
+    "region",
+    "country",
+    "venue",
+    "scope",
+    "about",
+    "format",
+    "website",
+    "event_contact",
+    "ieee_region",
+    "ieee_detail_url",
+)
+OPTIONAL_NULLABLE_FIELDS = ("paper_deadline", "is_virtual")
+PRESERVABLE_FIELDS = OPTIONAL_TEXT_FIELDS + OPTIONAL_NULLABLE_FIELDS
+MATERIAL_FIELDS = REQUIRED_FIELDS + PRESERVABLE_FIELDS
+DATE_FIELDS = ("start_date", "end_date", "paper_deadline", "last_verified")
+
+
+def parse_iso_date(value):
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+
+    normalized = value.strip()
+    try:
+        parsed = date.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == normalized else None
+
+
+def website_is_valid(value):
+    if not isinstance(value, str) or any(character.isspace() for character in value):
+        return False
+
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        if (
+            parsed.scheme.lower() not in ("http", "https")
+            or not parsed.netloc
+            or not hostname
+        ):
+            return False
+        parsed.port
+        hostname.encode("idna")
+    except (UnicodeError, ValueError):
+        return False
+    return True
+
+
+def validate_conference(conference):
+    if not isinstance(conference, dict):
+        return [("record", "must be an object")]
+
+    issues = []
+    event_id = conference.get("event_id")
+    if (
+        isinstance(event_id, bool)
+        or not isinstance(event_id, (int, str))
+        or (isinstance(event_id, str) and not event_id.strip())
+    ):
+        issues.append(("event_id", "is required"))
+
+    title = conference.get("title")
+    if not isinstance(title, str) or not title.strip():
+        issues.append(("title", "is required and must not be blank"))
+
+    parsed_dates = {}
+    for field in ("start_date", "end_date"):
+        value = conference.get(field)
+        parsed = parse_iso_date(value)
+        if parsed is None:
+            if value is None or (isinstance(value, str) and not value.strip()):
+                issues.append((field, "is required"))
+            else:
+                issues.append((field, "must be a valid ISO date in YYYY-MM-DD format"))
+        else:
+            parsed_dates[field] = parsed
+
+    for field in ("paper_deadline", "last_verified"):
+        value = conference.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if parse_iso_date(value) is None:
+            issues.append((field, "must be a valid ISO date in YYYY-MM-DD format"))
+
+    if (
+        "start_date" in parsed_dates
+        and "end_date" in parsed_dates
+        and parsed_dates["start_date"] > parsed_dates["end_date"]
+    ):
+        issues.append(("end_date", "must be on or after start_date"))
+
+    website = conference.get("website")
+    if website is not None and not (
+        isinstance(website, str) and not website.strip()
+    ):
+        if not website_is_valid(website):
+            issues.append((
+                "website",
+                "must be an absolute HTTP or HTTPS URL with a valid host and port",
+            ))
+
+    return issues
+
+
+def validate_records(conferences):
+    rejected_records = 0
+    for conference in conferences:
+        issues = validate_conference(conference)
+        if not issues:
+            continue
+
+        rejected_records += 1
+        if isinstance(conference, dict):
+            event_id = conference.get("event_id")
+        else:
+            event_id = None
+        event_label = event_id if event_id is not None else "<unavailable>"
+        for field, reason in issues:
+            print(
+                f"Rejected conference event_id={event_label} "
+                f"field={field}: {reason}"
+            )
+    return rejected_records
+
+
+def upsert_statement(values, dialect_name):
+    table = Conference.__table__
+    if dialect_name == "postgresql":
+        insert = postgresql_insert
+    elif dialect_name == "sqlite":
+        insert = sqlite_insert
+    else:
+        raise ValueError(f"Unsupported database dialect for conference upsert: {dialect_name}")
+
+    statement = insert(table).values(**values)
+    excluded = statement.excluded
+    assignments = {}
+    material_changes = []
+
+    for field in REQUIRED_FIELDS:
+        incoming = excluded[field]
+        assignments[field] = incoming
+        material_changes.append(table.c[field].is_distinct_from(incoming))
+
+    for field in OPTIONAL_TEXT_FIELDS:
+        incoming = func.coalesce(
+            func.nullif(func.trim(excluded[field]), ""),
+            table.c[field],
+        )
+        assignments[field] = incoming
+        material_changes.append(table.c[field].is_distinct_from(incoming))
+
+    for field in OPTIONAL_NULLABLE_FIELDS:
+        incoming = func.coalesce(excluded[field], table.c[field])
+        assignments[field] = incoming
+        material_changes.append(table.c[field].is_distinct_from(incoming))
+
+    assignments["last_verified"] = excluded.last_verified
+    assignments["updated_at"] = (
+        func.timezone("UTC", func.current_timestamp())
+        if dialect_name == "postgresql"
+        else func.current_timestamp()
     )
-    VALUES (
-        :source, :event_id, :title, :start_date, :end_date, :paper_deadline,
-        :city, :region, :country, :venue, :scope, :about, :format,
-        :is_virtual, :website, :event_contact, :ieee_region,
-        :ieee_detail_url, :last_verified
+
+    statement = statement.on_conflict_do_update(
+        index_elements=[table.c.source, table.c.event_id],
+        set_=assignments,
+        where=or_(*material_changes),
     )
-    ON CONFLICT (source, event_id) DO UPDATE SET
-        title = EXCLUDED.title,
-        start_date = EXCLUDED.start_date,
-        end_date = EXCLUDED.end_date,
-        paper_deadline = EXCLUDED.paper_deadline,
-        city = EXCLUDED.city,
-        region = EXCLUDED.region,
-        country = EXCLUDED.country,
-        venue = EXCLUDED.venue,
-        scope = EXCLUDED.scope,
-        about = EXCLUDED.about,
-        format = EXCLUDED.format,
-        is_virtual = EXCLUDED.is_virtual,
-        website = EXCLUDED.website,
-        event_contact = EXCLUDED.event_contact,
-        ieee_region = EXCLUDED.ieee_region,
-        ieee_detail_url = EXCLUDED.ieee_detail_url,
-        last_verified = EXCLUDED.last_verified,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE (
-        conferences.title,
-        conferences.start_date,
-        conferences.end_date,
-        conferences.paper_deadline,
-        conferences.city,
-        conferences.region,
-        conferences.country,
-        conferences.venue,
-        conferences.scope,
-        conferences.about,
-        conferences.format,
-        conferences.is_virtual,
-        conferences.website,
-        conferences.event_contact,
-        conferences.ieee_region,
-        conferences.ieee_detail_url,
-        conferences.last_verified
-    ) IS DISTINCT FROM (
-        EXCLUDED.title,
-        EXCLUDED.start_date,
-        EXCLUDED.end_date,
-        EXCLUDED.paper_deadline,
-        EXCLUDED.city,
-        EXCLUDED.region,
-        EXCLUDED.country,
-        EXCLUDED.venue,
-        EXCLUDED.scope,
-        EXCLUDED.about,
-        EXCLUDED.format,
-        EXCLUDED.is_virtual,
-        EXCLUDED.website,
-        EXCLUDED.event_contact,
-        EXCLUDED.ieee_region,
-        EXCLUDED.ieee_detail_url,
-        EXCLUDED.last_verified
-    )
-    RETURNING id, (xmax = 0) AS inserted
-""")
+    if dialect_name == "postgresql":
+        return statement.returning(
+            table.c.id,
+            literal_column("(xmax = 0)").label("inserted"),
+        )
+    return statement.returning(table.c.id)
 
 
 def record_values(conference):
@@ -109,6 +225,18 @@ def record_values(conference):
         for field in SOURCE_FIELDS
     }
     values["is_virtual"] = conference.get("is_virtual", False)
+
+    for field in PRESERVABLE_FIELDS:
+        value = values[field]
+        if isinstance(value, str) and not value.strip():
+            values[field] = None
+
+    for field in DATE_FIELDS:
+        value = values[field]
+        if isinstance(value, str):
+            value = value.strip()
+            values[field] = date.fromisoformat(value) if value else None
+
     values["source"] = SOURCE
     values["event_id"] = conference["event_id"]
     return values
@@ -141,14 +269,31 @@ def load_existing(conn):
 
 
 def values_differ(existing, values):
-    for field in SOURCE_FIELDS:
+    for field in MATERIAL_FIELDS:
         current = existing[field]
         expected = values[field]
+        if field in PRESERVABLE_FIELDS and expected is None:
+            expected = current
         if hasattr(current, "isoformat") and isinstance(expected, str):
             current = current.isoformat()
+        elif hasattr(expected, "isoformat") and isinstance(current, str):
+            expected = expected.isoformat()
         if current != expected:
             return True
     return False
+
+
+def update_verification_date(conn, values):
+    table = Conference.__table__
+    conn.execute(
+        update(table)
+        .where(
+            table.c.source == values["source"],
+            table.c.event_id == values["event_id"],
+            table.c.last_verified.is_distinct_from(values["last_verified"]),
+        )
+        .values(last_verified=values["last_verified"])
+    )
 
 
 def report(stats, source_count, dry_run, failed=False):
@@ -177,6 +322,18 @@ def sync(conferences, dry_run=False, stats_out=None):
     }
     current_event_id = None
 
+    rejected_records = validate_records(conferences)
+    if rejected_records:
+        stats["errors"] = rejected_records
+        print(
+            f"\nRejected {rejected_records} conference record(s); "
+            "no database writes were attempted."
+        )
+        report(stats, len(conferences), dry_run, failed=True)
+        if stats_out is not None:
+            stats_out.update(stats)
+        return 1
+
     try:
         connection = engine.connect() if dry_run else engine.begin()
         with connection as conn:
@@ -200,14 +357,29 @@ def sync(conferences, dry_run=False, stats_out=None):
                         stats["unchanged"] += 1
                     conference_id = None
                 else:
-                    result = conn.execute(UPSERT_CONFERENCE, values).first()
+                    existing_id = None
+                    if conn.dialect.name == "sqlite":
+                        existing_id = conn.execute(
+                            select(Conference.id).where(
+                                Conference.source == values["source"],
+                                Conference.event_id == current_event_id,
+                            )
+                        ).scalar_one_or_none()
+
+                    result = conn.execute(
+                        upsert_statement(values, conn.dialect.name)
+                    ).first()
                     if result is None:
+                        update_verification_date(conn, values)
                         stats["unchanged"] += 1
                         conference_id = conn.execute(text("""
                             SELECT id FROM conferences
                             WHERE source = :source AND event_id = :event_id
                         """), values).scalar_one()
-                    elif result.inserted:
+                    elif conn.dialect.name == "postgresql" and result.inserted:
+                        stats["inserted"] += 1
+                        conference_id = result.id
+                    elif conn.dialect.name == "sqlite" and existing_id is None:
                         stats["inserted"] += 1
                         conference_id = result.id
                     else:
@@ -246,9 +418,7 @@ def sync(conferences, dry_run=False, stats_out=None):
             stats[key] = 0
         stats["errors"] = 1
         print("\nAll database writes were rolled back.")
-        if current_event_id is not None:
-            print(f"Failed near event_id: {current_event_id}")
-        print(f"Error: {type(exc).__name__}: {exc}")
+        print(f"Error category: {type(exc).__name__}")
         report(stats, len(conferences), dry_run, failed=True)
         if stats_out is not None:
             stats_out.update(stats)
@@ -271,7 +441,7 @@ def main():
         if not isinstance(conferences, list):
             raise ValueError("Source JSON must contain a list of conferences")
     except Exception as exc:
-        print(f"Unable to load source data: {type(exc).__name__}: {exc}")
+        print(f"Unable to load source data: error_category={type(exc).__name__}")
         print("Errors: 1")
         return 1
 

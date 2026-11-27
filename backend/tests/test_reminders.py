@@ -4,13 +4,12 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
-from sqlalchemy import Column, Table, Text, Uuid, create_engine, text
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.auth import get_current_user_id
-from app.database import Base
-from app.models.conference import Conference, DeadlineReminder, UserNotification
+from app.models.conference import Conference, DeadlineReminder, User, UserNotification
 from app.routers.reminders import (
     ReminderCreate,
     ReminderUpdate,
@@ -32,14 +31,7 @@ class DeadlineReminderTests(unittest.TestCase):
             poolclass=StaticPool,
         )
         self.connection = self.engine.connect()
-        users_table = Table(
-            "users",
-            Base.metadata,
-            Column("id", Uuid(as_uuid=True), primary_key=True),
-            Column("email", Text, nullable=False),
-            extend_existing=True,
-        )
-        users_table.create(self.engine)
+        User.__table__.create(self.engine)
         Conference.__table__.create(self.engine)
         DeadlineReminder.__table__.create(self.engine)
         UserNotification.__table__.create(self.engine)

@@ -49,18 +49,9 @@ def split_semicolon(value):
 
 
 def normalize_url(value):
-    value = clean_string(value)
-
-    if not value:
+    if value is None:
         return ""
-
-    if value.startswith("http://"):
-        return value
-
-    if value.startswith("https://"):
-        return value
-
-    return "https://" + value
+    return str(value)
 
 
 def normalize_date(value):
@@ -69,11 +60,7 @@ def normalize_date(value):
     if not value:
         return None
 
-    try:
-        date.fromisoformat(value)
-        return value
-    except ValueError:
-        return None
+    return value
 
 
 def normalize_bool(value):
@@ -262,6 +249,16 @@ def validate_conferences(conferences):
     invalid_start_dates = []
     invalid_end_dates = []
     missing_dates = []
+    invalid_date_ranges = []
+
+    def parsed_iso_date(value):
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.isoformat() == value else None
 
     for conference in conferences:
 
@@ -289,7 +286,8 @@ def validate_conferences(conferences):
 
         start_date = conference.get("start_date")
 
-        if not start_date:
+        parsed_start_date = parsed_iso_date(start_date)
+        if parsed_start_date is None:
             invalid_start_dates.append(event_id)
 
         # -----------------------------------------------
@@ -298,7 +296,8 @@ def validate_conferences(conferences):
 
         end_date = conference.get("end_date")
 
-        if not end_date:
+        parsed_end_date = parsed_iso_date(end_date)
+        if parsed_end_date is None:
             invalid_end_dates.append(event_id)
 
         # -----------------------------------------------
@@ -308,12 +307,20 @@ def validate_conferences(conferences):
         if not start_date or not end_date:
             missing_dates.append(event_id)
 
+        if (
+            parsed_start_date is not None
+            and parsed_end_date is not None
+            and parsed_start_date > parsed_end_date
+        ):
+            invalid_date_ranges.append(event_id)
+
     return {
         "duplicate_ids": duplicate_ids,
         "missing_titles": missing_titles,
         "invalid_start_dates": invalid_start_dates,
         "invalid_end_dates": invalid_end_dates,
         "missing_dates": missing_dates,
+        "invalid_date_ranges": invalid_date_ranges,
     }
 
 
@@ -505,6 +512,11 @@ def main():
     print(
         f"Missing dates       : "
         f"{len(validation['missing_dates'])}"
+    )
+
+    print(
+        f"Invalid date ranges : "
+        f"{len(validation['invalid_date_ranges'])}"
     )
 
     print(

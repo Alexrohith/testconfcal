@@ -4,6 +4,10 @@ import type {
   ConferenceDetail,
   ConferenceQuery,
   ConferenceResponse,
+  EmailPreferences,
+  EmailPreferencesUpdate,
+  EmailUnsubscribeResponse,
+  EmailUnsubscribeStatus,
   RecommendedConferenceResponse,
 } from "@/src/types/api";
 import { createClient } from "@/src/lib/supabase/client";
@@ -54,6 +58,57 @@ export async function requestWithAccessToken<T>(
 
   if (!response.ok) throw new ApiRequestError(response.status);
   return (await response.json()) as T;
+}
+
+export function getEmailPreferences(
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<EmailPreferences> {
+  return requestWithAccessToken(
+    "/api/email-preferences",
+    "GET",
+    accessToken,
+    signal,
+  );
+}
+
+export function updateEmailPreferences(
+  accessToken: string,
+  updates: EmailPreferencesUpdate,
+): Promise<EmailPreferences> {
+  return requestWithAccessToken(
+    "/api/email-preferences",
+    "PATCH",
+    accessToken,
+    undefined,
+    updates,
+  );
+}
+
+export async function postEmailUnsubscribe(
+  token: string,
+): Promise<EmailUnsubscribeResponse> {
+  const response = await fetch("/api/email-unsubscribe", {
+    method: "POST",
+    cache: "no-store",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ token }),
+  });
+
+  if (!response.ok) throw new ApiRequestError(response.status);
+  const result = await response.json() as EmailUnsubscribeResponse;
+  const statuses: EmailUnsubscribeStatus[] = [
+    "unsubscribed",
+    "already_unsubscribed",
+    "expired_or_invalid",
+  ];
+  if (!statuses.includes(result.status)) {
+    throw new Error("Unsubscribe request returned an invalid response.");
+  }
+  return result;
 }
 
 export async function getRecommendedConferences(

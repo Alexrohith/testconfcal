@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:explore": "node --test src/lib/explore/url-state.test.mjs",
+    "test:email-preferences": "node --test src/lib/email-preferences-state.test.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",

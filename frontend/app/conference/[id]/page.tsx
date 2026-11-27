@@ -1,6 +1,10 @@
 import ConferenceDetails from "@/components/conferences/ConferenceDetails";
 
-export default async function ConferencePage({ params }: PageProps<"/conference/[id]">) {
-  const { id } = await params;
-  return <ConferenceDetails id={id} />;
+export default async function ConferencePage({
+  params,
+  searchParams,
+}: PageProps<"/conference/[id]">) {
+  const [{ id }, query] = await Promise.all([params, searchParams]);
+  const returnTo = Array.isArray(query.returnTo) ? query.returnTo[0] : query.returnTo;
+  return <ConferenceDetails id={id} returnTo={returnTo} />;
 }

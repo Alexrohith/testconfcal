@@ -6,11 +6,17 @@ import requests
 from dotenv import load_dotenv
 from fastapi import Header, HTTPException
 
+from app.config import load_runtime_config, runtime_environment
+
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 def _supabase_configuration() -> tuple[str | None, str | None]:
+    if runtime_environment() == "staging":
+        config = load_runtime_config()
+        return config.get("SUPABASE_URL"), config.get("SUPABASE_ANON_KEY")
+
     load_dotenv(BACKEND_DIR / ".env")
     load_dotenv(BACKEND_DIR.parent / "frontend" / ".env.local")
 

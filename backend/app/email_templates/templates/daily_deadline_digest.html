@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="x-apple-disable-message-reformatting">
+  <title>Daily Deadline Digest</title>
+  <style>
+    @media screen and (max-width: 640px) {
+      .email-shell { width: 100% !important; }
+      .email-content { padding-right: 20px !important; padding-left: 20px !important; }
+      .email-header { padding-right: 20px !important; padding-left: 20px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background-color:#f8f8f4;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#f8f8f4;">
+    <tr>
+      <td align="center" style="padding:24px 12px;">
+        <table class="email-shell" role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;border:1px solid #dfe5df;border-radius:10px;background-color:#ffffff;">
+          $header
+          <tr>
+            <td class="email-content" style="padding:0 32px 28px;">
+              <p style="margin:0 0 9px;color:#166b50;font-family:Arial,sans-serif;font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;">Daily deadline digest</p>
+              <h1 style="margin:0 0 15px;color:#182421;font-family:Arial,sans-serif;font-size:27px;line-height:1.25;font-weight:700;">Upcoming deadlines for your saved conferences</h1>
+              <p style="margin:0 0 8px;color:#182421;font-family:Arial,sans-serif;font-size:15px;line-height:1.6;">Hi $greeting,</p>
+              <p style="margin:0 0 20px;color:#53615c;font-family:Arial,sans-serif;font-size:14px;line-height:1.65;">Here are the saved conferences with a paper deadline approaching. Your 7-, 3-, and 1-day indicators help you plan your next submission.</p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+                $conference_cards
+              </table>
+              $cta
+              <p style="margin:8px 0 0;color:#66736e;font-family:Arial,sans-serif;font-size:12px;line-height:1.6;">Good luck with your submissions—we’ll help keep the important dates in view.</p>
+            </td>
+          </tr>
+          $footer
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

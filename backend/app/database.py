@@ -1,23 +1,29 @@
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import sessionmaker
 
-BACKEND_DIR = Path(__file__).resolve().parents[1]
-load_dotenv(BACKEND_DIR / ".env")
+from app.config import load_runtime_config
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+RUNTIME_CONFIG = load_runtime_config()
+DATABASE_URL = RUNTIME_CONFIG.get("DATABASE_URL")
 
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is not set")
 
 
+def _connect_args_for_database_url(database_url: str) -> dict[str, str]:
+    if make_url(database_url).get_backend_name() == "postgresql":
+        return {"options": "-c timezone=UTC"}
+    return {}
+
+
+connect_args = _connect_args_for_database_url(DATABASE_URL)
+
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
+    connect_args=connect_args,
 )
 
 

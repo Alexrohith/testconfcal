@@ -1,0 +1,13 @@
+Hi $greeting,
+
+Here are the saved conferences with a paper deadline approaching. Deadline indicators show 7, 3, or 1 day remaining.
+
+$conference_items
+
+View saved conferences: $cta_url
+
+Manage email preferences: $preferences_url
+$unsubscribe_label: $unsubscribe_url
+
+ConfCal — Academic Conference Companion
+Discover. Track. Never miss a deadline.

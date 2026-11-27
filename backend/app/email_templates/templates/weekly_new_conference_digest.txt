@@ -1,0 +1,13 @@
+Hi $greeting,
+
+Here are the conferences newly added to ConfCal this week. Explore their dates, categories, and paper deadlines.
+
+$conference_items
+
+Explore conferences: $cta_url
+
+Manage email preferences: $preferences_url
+$unsubscribe_label: $unsubscribe_url
+
+ConfCal — Academic Conference Companion
+Discover. Track. Never miss a deadline.
