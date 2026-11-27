@@ -14,12 +14,15 @@ permissions:
 
 jobs:
   send-digest:
+    if: ${{ vars.ENABLE_EMAIL_DIGESTS == 'true' }}
     name: Send weekly new-conference digest
     runs-on: ubuntu-latest
     timeout-minutes: 30
+
     defaults:
       run:
         working-directory: backend
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
