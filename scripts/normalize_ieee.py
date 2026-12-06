@@ -1,6 +1,8 @@
+
 import json
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 # ============================================================
@@ -48,10 +50,185 @@ def split_semicolon(value):
     ]
 
 
+# ============================================================
+# URL NORMALIZATION
+# ============================================================
+
+PLACEHOLDER_URLS = {
+    "under development",
+    "under construction",
+    "not available",
+    "not yet available",
+    "not operational yet",
+    "coming soon",
+    "tba",
+    "n/a",
+    "na",
+    "none",
+    "null",
+}
+
+
+def is_valid_http_url(value):
+    """
+    Validate an absolute HTTP/HTTPS URL.
+    """
+
+    if not isinstance(value, str):
+        return False
+
+    value = value.strip()
+
+    if not value or any(c.isspace() for c in value):
+        return False
+
+    try:
+        parsed = urlsplit(value)
+
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+
+        if not parsed.netloc or not parsed.hostname:
+            return False
+
+        parsed.port
+        parsed.hostname.encode("idna")
+
+        return True
+
+    except (ValueError, UnicodeError, AttributeError):
+        return False
+
+
 def normalize_url(value):
+    """
+    Normalize IEEE conference URLs.
+
+    - Preserve valid HTTP/HTTPS URLs.
+    - Add HTTPS to legitimate scheme-less URLs.
+    - Remove recognized explanatory suffixes.
+    - Reject malformed URLs and placeholders.
+    """
+
+    if value is None or not isinstance(value, str):
+        return None
+
+    value = value.strip()
+
+    if not value:
+        return None
+
+    placeholders = {
+        "under development",
+        "under construction",
+        "not available",
+        "not yet available",
+        "not operational yet",
+        "coming soon",
+        "tba",
+        "n/a",
+        "na",
+        "none",
+        "null",
+    }
+
+    if value.lower() in placeholders:
+        return None
+
+    # Remove only recognized explanatory suffixes.
+    suffixes = (
+        " (under construction)",
+        " (not operational yet)",
+        " (under development)",
+    )
+
+    for suffix in suffixes:
+        if value.lower().endswith(suffix):
+            value = value[:-len(suffix)].strip()
+            break
+
+    # Reject remaining whitespace instead of guessing.
+    if any(character.isspace() for character in value):
+        return None
+
+    # Already has a scheme: validate without rewriting.
+    if "://" in value:
+        return value if is_valid_http_url(value) else None
+
+    # Reject protocol-relative URLs and other malformed schemes.
+    if value.startswith("//") or ":" in value.split("/")[0]:
+        return None
+
+    # Add HTTPS to scheme-less domains.
+    candidate = "https://" + value
+
+    if is_valid_http_url(candidate):
+        return candidate
+
+    return None
+
+    """
+    Normalize IEEE conference website URLs.
+
+    - Preserve valid HTTP/HTTPS URLs.
+    - Convert empty and invalid URLs to None.
+    - Reject placeholder URLs.
+    - Remove only recognized explanatory suffixes
+      when the remaining URL is independently valid.
+    - Never blindly truncate malformed URLs.
+    """
+
     if value is None:
-        return ""
-    return str(value)
+        return None
+
+    if not isinstance(value, str):
+        return None
+
+    value = value.strip()
+
+    if not value:
+        return None
+
+    if value.lower() in PLACEHOLDER_URLS:
+        return None
+
+    # Reject obvious placeholder values.
+    if any(
+        placeholder in value.lower()
+        for placeholder in (
+            "under development",
+            "under construction",
+            "not operational",
+            "coming soon",
+        )
+    ):
+        # Allow a recognized explanatory suffix to be
+        # evaluated below instead of rejecting immediately.
+        pass
+
+    # First, accept the complete value if valid.
+    if is_valid_http_url(value):
+        return value
+
+    # Some IEEE records append explanatory notes.
+    # Strip only these known suffixes.
+    known_suffixes = (
+        " (under construction)",
+        " (not operational yet)",
+        " (under development)",
+    )
+
+    for suffix in known_suffixes:
+
+        if value.lower().endswith(suffix):
+
+            candidate = value[:-len(suffix)].strip()
+
+            if is_valid_http_url(candidate):
+                return candidate
+
+    # Do not guess or truncate malformed URLs.
+    return None
 
 
 def normalize_date(value):
@@ -254,10 +431,12 @@ def validate_conferences(conferences):
     def parsed_iso_date(value):
         if not isinstance(value, str):
             return None
+
         try:
             parsed = date.fromisoformat(value)
         except ValueError:
             return None
+
         return parsed if parsed.isoformat() == value else None
 
     for conference in conferences:
@@ -287,6 +466,7 @@ def validate_conferences(conferences):
         start_date = conference.get("start_date")
 
         parsed_start_date = parsed_iso_date(start_date)
+
         if parsed_start_date is None:
             invalid_start_dates.append(event_id)
 
@@ -297,6 +477,7 @@ def validate_conferences(conferences):
         end_date = conference.get("end_date")
 
         parsed_end_date = parsed_iso_date(end_date)
+
         if parsed_end_date is None:
             invalid_end_dates.append(event_id)
 
@@ -439,8 +620,30 @@ def main():
     )
 
     # --------------------------------------------------------
+    # Website summary
+    # --------------------------------------------------------
+
+    valid_websites = sum(
+        1
+        for conference in normalized
+        if conference.get("website") is not None
+    )
+
+    missing_websites = len(normalized) - valid_websites
+
+    print("\nWEBSITE NORMALIZATION")
+    print("-" * 80)
+    print(f"Valid websites       : {valid_websites}")
+    print(f"Missing/invalid URLs : {missing_websites}")
+
+    # --------------------------------------------------------
     # Save normalized dataset
     # --------------------------------------------------------
+
+    OUTPUT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
     with open(
         OUTPUT_FILE,
