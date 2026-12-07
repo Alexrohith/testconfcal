@@ -14,6 +14,9 @@ ROLLBACK = (
 EMAIL_INFRASTRUCTURE = (
     BACKEND_DIR / "migrations" / "004_email_digest_infrastructure.sql"
 ).read_text(encoding="utf-8")
+EMAIL_DEFAULTS = (
+    BACKEND_DIR / "migrations" / "010_email_digests_default_on.sql"
+).read_text(encoding="utf-8")
 
 
 def compact(sql):
@@ -160,7 +163,7 @@ class AuthUserProvisioningMigrationTests(unittest.TestCase):
             sql,
         )
 
-    def test_provisioned_users_receive_disabled_email_preferences(self):
+    def test_provisioned_users_receive_email_preferences_with_enabled_defaults(self):
         preferences_sql = compact(EMAIL_INFRASTRUCTURE)
         self.assertIn(
             "after insert on public.users for each row execute function "
@@ -174,6 +177,15 @@ class AuthUserProvisioningMigrationTests(unittest.TestCase):
         self.assertIn(
             "weekly_new_conference_digest_enabled boolean not null default false",
             preferences_sql,
+        )
+        defaults_sql = compact(EMAIL_DEFAULTS)
+        self.assertIn(
+            "alter column daily_deadline_digest_enabled set default true",
+            defaults_sql,
+        )
+        self.assertIn(
+            "alter column weekly_new_conference_digest_enabled set default true",
+            defaults_sql,
         )
 
     def test_backfill_is_conflict_safe_and_preserves_existing_profiles(self):

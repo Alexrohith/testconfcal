@@ -59,15 +59,15 @@ class EmailPreferencesApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 401)
 
-    def test_missing_preferences_are_created_disabled_and_read_is_private(self):
+    def test_missing_preferences_are_created_enabled_and_read_is_private(self):
         response = self.client.get("/api/email-preferences")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
             {
-                "daily_deadline_digest_enabled": False,
-                "weekly_new_conference_digest_enabled": False,
+                "daily_deadline_digest_enabled": True,
+                "weekly_new_conference_digest_enabled": True,
             },
         )
         self.assertEqual(
@@ -93,7 +93,7 @@ class EmailPreferencesApiTests(unittest.TestCase):
             daily_response.json(),
             {
                 "daily_deadline_digest_enabled": True,
-                "weekly_new_conference_digest_enabled": False,
+                "weekly_new_conference_digest_enabled": True,
             },
         )
         self.assertEqual(
@@ -123,15 +123,15 @@ class EmailPreferencesApiTests(unittest.TestCase):
         self.assertEqual(
             other_preferences,
             {
-                "daily_deadline_digest_enabled": False,
-                "weekly_new_conference_digest_enabled": False,
+                "daily_deadline_digest_enabled": True,
+                "weekly_new_conference_digest_enabled": True,
             },
         )
         self.assertEqual(rejected_update.status_code, 422)
         with Session(self.engine) as db:
             first_user_preferences = db.get(UserEmailPreference, self.user_id)
             self.assertTrue(first_user_preferences.daily_deadline_digest_enabled)
-            self.assertFalse(first_user_preferences.weekly_new_conference_digest_enabled)
+            self.assertTrue(first_user_preferences.weekly_new_conference_digest_enabled)
 
     def test_invalid_payloads_are_rejected_without_changing_preferences(self):
         invalid_payloads = (
@@ -153,3 +153,5 @@ class EmailPreferencesApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+

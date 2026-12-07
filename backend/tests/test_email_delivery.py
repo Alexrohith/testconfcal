@@ -55,7 +55,7 @@ class EmailDeliveryInfrastructureTests(unittest.TestCase):
         self.engine.dispose()
         self.temporary_directory.cleanup()
 
-    def test_preference_database_defaults_are_false(self):
+    def test_preference_database_defaults_are_true(self):
         with self.engine.begin() as connection:
             connection.execute(
                 text("INSERT INTO user_email_preferences (user_id) VALUES (:user_id)"),
@@ -64,8 +64,8 @@ class EmailDeliveryInfrastructureTests(unittest.TestCase):
 
         with self.Session() as db:
             preference = db.get(UserEmailPreference, self.user_id)
-            self.assertFalse(preference.daily_deadline_digest_enabled)
-            self.assertFalse(preference.weekly_new_conference_digest_enabled)
+            self.assertTrue(preference.daily_deadline_digest_enabled)
+            self.assertTrue(preference.weekly_new_conference_digest_enabled)
 
     def test_migration_backfills_existing_users_and_seeds_future_users(self):
         migration_path = (
@@ -90,10 +90,10 @@ class EmailDeliveryInfrastructureTests(unittest.TestCase):
         with self.Session() as db:
             first = get_or_create_email_preferences(db, self.user_id)
             second = get_or_create_email_preferences(db, self.other_user_id)
-            self.assertFalse(first.daily_deadline_digest_enabled)
-            self.assertFalse(first.weekly_new_conference_digest_enabled)
-            self.assertFalse(second.daily_deadline_digest_enabled)
-            self.assertFalse(second.weekly_new_conference_digest_enabled)
+            self.assertTrue(first.daily_deadline_digest_enabled)
+            self.assertTrue(first.weekly_new_conference_digest_enabled)
+            self.assertTrue(second.daily_deadline_digest_enabled)
+            self.assertTrue(second.weekly_new_conference_digest_enabled)
 
             updated = update_email_preferences(
                 db,
@@ -105,8 +105,8 @@ class EmailDeliveryInfrastructureTests(unittest.TestCase):
 
             self.assertTrue(updated.daily_deadline_digest_enabled)
             self.assertFalse(updated.weekly_new_conference_digest_enabled)
-            self.assertFalse(other.daily_deadline_digest_enabled)
-            self.assertFalse(other.weekly_new_conference_digest_enabled)
+            self.assertTrue(other.daily_deadline_digest_enabled)
+            self.assertTrue(other.weekly_new_conference_digest_enabled)
 
     def test_delivery_logical_key_is_unique_per_user_and_stream(self):
         with self.Session() as db:

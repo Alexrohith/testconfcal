@@ -88,14 +88,14 @@ class UserEmailPreference(Base):
     daily_deadline_digest_enabled = Column(
         Boolean,
         nullable=False,
-        default=False,
-        server_default=text("FALSE"),
+        default=True,
+        server_default=text("TRUE"),
     )
     weekly_new_conference_digest_enabled = Column(
         Boolean,
         nullable=False,
-        default=False,
-        server_default=text("FALSE"),
+        default=True,
+        server_default=text("TRUE"),
     )
     created_at = Column(
         DateTime(timezone=True),
@@ -275,3 +275,4 @@ class UserNotification(Base):
     paper_deadline = Column(Date, nullable=False)
     created_at = Column(DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP"))
     read_at = Column(DateTime)
+

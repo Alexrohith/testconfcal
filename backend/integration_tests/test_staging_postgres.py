@@ -305,8 +305,8 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
             self.assertEqual(provisioned.email, email)
             self.assertEqual(provisioned.name, "Phase 10C Trigger")
             self.assertEqual(provisioned.avatar_url, "https://example.invalid/avatar")
-            self.assertFalse(preferences.daily_deadline_digest_enabled)
-            self.assertFalse(preferences.weekly_new_conference_digest_enabled)
+            self.assertTrue(preferences.daily_deadline_digest_enabled)
+            self.assertTrue(preferences.weekly_new_conference_digest_enabled)
             connection.execute(
                 text("DELETE FROM auth.users WHERE id = :id AND email = :email"),
                 {"id": user_id, "email": email},
@@ -331,8 +331,8 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
 
         with self.session_factory() as session:
             initial = get_or_create_email_preferences(session, self.user_id)
-            self.assertFalse(initial.daily_deadline_digest_enabled)
-            self.assertFalse(initial.weekly_new_conference_digest_enabled)
+            self.assertTrue(initial.daily_deadline_digest_enabled)
+            self.assertTrue(initial.weekly_new_conference_digest_enabled)
             updated = update_email_preferences(
                 session,
                 self.user_id,

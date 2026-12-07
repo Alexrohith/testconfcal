@@ -77,8 +77,8 @@ CREATE TABLE user_email_preferences (
     user_id UUID PRIMARY KEY
         REFERENCES users(id)
         ON DELETE CASCADE,
-    daily_deadline_digest_enabled BOOLEAN NOT NULL DEFAULT FALSE,
-    weekly_new_conference_digest_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    daily_deadline_digest_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    weekly_new_conference_digest_enabled BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
