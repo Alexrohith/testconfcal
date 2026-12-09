@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 
 from app.models.conference import (
     EmailDigestDelivery,
+    EmailGmailQuotaLock,
+    EmailGmailQuotaReservation,
     EmailResendQuotaReservation,
     EmailResendQuotaUsage,
     UserEmailPreference,
@@ -28,6 +30,10 @@ MAX_EMAIL_DELIVERY_ATTEMPTS = 6
 RESEND_DAILY_EMAIL_LIMIT = 100
 RESEND_MONTHLY_EMAIL_LIMIT = 3000
 RESEND_DAILY_DIGEST_LIMIT = 85
+GMAIL_SMTP_ROLLING_WINDOW = timedelta(hours=24)
+GMAIL_SMTP_MESSAGE_LIMIT = 100
+GMAIL_SMTP_DIGEST_LIMIT = 80
+GMAIL_SMTP_ESSENTIAL_LIMIT = 20
 EmailQuotaPriority = Literal["digest", "essential"]
 
 
@@ -45,6 +51,7 @@ class EmailQuotaReservationResult:
     error_code: str | None = None
     reservation_attempt_count: int | None = None
     reservation_status: Literal["reserved", "consumed"] | None = None
+    reservation_is_new: bool = False
 
 
 def _utc_datetime(value: datetime | None) -> datetime:
@@ -276,6 +283,240 @@ def reserve_resend_email_quota(
         raise
 
 
+def reserve_gmail_smtp_email_quota(
+    db: Session,
+    delivery_id: int,
+    attempt_count: int,
+    priority: EmailQuotaPriority,
+    now: datetime | None = None,
+) -> EmailQuotaReservationResult:
+    if isinstance(attempt_count, bool) or not isinstance(attempt_count, int) or attempt_count < 1:
+        raise ValueError("attempt_count must be a positive integer.")
+    if not isinstance(priority, str) or priority not in {"digest", "essential"}:
+        raise ValueError("Unsupported email quota priority.")
+
+    reserved_at = _utc_datetime(now)
+    cutoff = reserved_at - GMAIL_SMTP_ROLLING_WINDOW
+    reservation = EmailGmailQuotaReservation
+    lock = EmailGmailQuotaLock
+
+    try:
+        delivery_exists = (
+            db.query(EmailDigestDelivery.id)
+            .filter(EmailDigestDelivery.id == delivery_id)
+            .with_for_update()
+            .first()
+        )
+        if delivery_exists is None:
+            raise ValueError("An existing email delivery is required for quota reservation.")
+
+        lock_table = lock.__table__
+        db.execute(
+            _insert_for_dialect(db, lock_table)
+            .values(id=1, updated_at=reserved_at)
+            .on_conflict_do_update(
+                index_elements=[lock_table.c.id],
+                set_={"updated_at": reserved_at},
+            )
+        )
+        db.execute(
+            select(lock)
+            .where(lock.id == 1)
+            .with_for_update()
+        ).scalar_one()
+
+        existing = (
+            db.query(reservation)
+            .filter(
+                reservation.delivery_id == delivery_id,
+                reservation.status.in_(("reserved", "consumed")),
+            )
+            .order_by(reservation.created_at.desc(), reservation.id.desc())
+            .with_for_update()
+            .first()
+        )
+        if existing is not None:
+            existing_created_at = _stored_utc_datetime(existing.created_at)
+            if existing_created_at > cutoff:
+                db.commit()
+                return EmailQuotaReservationResult(
+                    True,
+                    reservation_attempt_count=existing.attempt_count,
+                    reservation_status=existing.status,
+                    reservation_is_new=False,
+                )
+
+            db.execute(
+                update(reservation)
+                .where(reservation.id == existing.id)
+                .values(
+                    status="reserved",
+                    created_at=reserved_at,
+                    updated_at=reserved_at,
+                )
+            )
+            db.commit()
+            return EmailQuotaReservationResult(
+                True,
+                reservation_attempt_count=existing.attempt_count,
+                reservation_status="reserved",
+                reservation_is_new=True,
+            )
+
+        active_reservations = (
+            db.query(reservation)
+            .filter(
+                reservation.status.in_(("reserved", "consumed")),
+                reservation.created_at > cutoff,
+            )
+            .all()
+        )
+        total_count = len(active_reservations)
+        priority_count = sum(
+            1 for item in active_reservations if item.priority == priority
+        )
+        error_code = None
+        if total_count >= GMAIL_SMTP_MESSAGE_LIMIT:
+            error_code = "gmail_smtp_rolling_24h_total_limit"
+            blockers = active_reservations
+        elif priority == "digest" and priority_count >= GMAIL_SMTP_DIGEST_LIMIT:
+            error_code = "gmail_smtp_rolling_24h_digest_limit"
+            blockers = [
+                item for item in active_reservations if item.priority == "digest"
+            ]
+        elif (
+            priority == "essential"
+            and priority_count >= GMAIL_SMTP_ESSENTIAL_LIMIT
+        ):
+            error_code = "gmail_smtp_rolling_24h_essential_limit"
+            blockers = [
+                item
+                for item in active_reservations
+                if item.priority == "essential"
+            ]
+        else:
+            blockers = []
+
+        if error_code is not None:
+            if not blockers:
+                raise RuntimeError("The Gmail SMTP quota window has no expiry to schedule.")
+            retry_at = min(
+                _stored_utc_datetime(item.created_at) + GMAIL_SMTP_ROLLING_WINDOW
+                for item in blockers
+            )
+            db.rollback()
+            return EmailQuotaReservationResult(
+                False,
+                retry_at=retry_at,
+                error_code=error_code,
+            )
+
+        reservation_id = db.execute(
+            _insert_for_dialect(db, reservation.__table__)
+            .values(
+                delivery_id=delivery_id,
+                attempt_count=attempt_count,
+                priority=priority,
+                status="reserved",
+                created_at=reserved_at,
+                updated_at=reserved_at,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    reservation.delivery_id,
+                    reservation.attempt_count,
+                ],
+            )
+            .returning(reservation.id)
+        ).scalar_one_or_none()
+        if reservation_id is None:
+            existing = (
+                db.query(reservation)
+                .filter(
+                    reservation.delivery_id == delivery_id,
+                    reservation.attempt_count == attempt_count,
+                )
+                .with_for_update()
+                .one()
+            )
+            if existing.status in {"reserved", "consumed"}:
+                db.commit()
+                return EmailQuotaReservationResult(
+                    True,
+                    reservation_attempt_count=existing.attempt_count,
+                    reservation_status=existing.status,
+                    reservation_is_new=False,
+                )
+            db.rollback()
+            raise RuntimeError(
+                "A released Gmail SMTP quota reservation cannot be reused."
+            )
+
+        db.commit()
+        return EmailQuotaReservationResult(
+            True,
+            reservation_attempt_count=attempt_count,
+            reservation_status="reserved",
+            reservation_is_new=True,
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+    except (RuntimeError, ValueError):
+        db.rollback()
+        raise
+
+
+def finalize_gmail_smtp_email_quota_reservation(
+    db: Session,
+    delivery_id: int,
+    attempt_count: int,
+    accepted: bool,
+    now: datetime | None = None,
+) -> bool:
+    finalized_at = _utc_datetime(now)
+    reservation = EmailGmailQuotaReservation
+    try:
+        current = (
+            db.query(reservation)
+            .filter(
+                reservation.delivery_id == delivery_id,
+                reservation.attempt_count == attempt_count,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+        if current is None:
+            db.commit()
+            return False
+        if current.status == "consumed" and accepted:
+            db.commit()
+            return True
+        if current.status not in {"reserved", "consumed"}:
+            db.commit()
+            return False
+
+        next_status = "consumed" if accepted else "released"
+        changed = db.execute(
+            update(reservation)
+            .where(
+                reservation.id == current.id,
+                reservation.status.in_(("reserved", "consumed")),
+            )
+            .values(status=next_status, updated_at=finalized_at)
+            .returning(reservation.id)
+        ).scalar_one_or_none()
+        if changed is None:
+            db.rollback()
+            return False
+
+        db.commit()
+        return True
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+
 def finalize_resend_email_quota_reservation(
     db: Session,
     delivery_id: int,
@@ -416,42 +657,6 @@ def defer_email_delivery_for_quota(
         raise
 
 
-def quarantine_email_delivery(
-    db: Session,
-    claim: EmailDeliveryClaim,
-    error_code: str,
-    now: datetime | None = None,
-) -> bool:
-    if not isinstance(error_code, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", error_code):
-        raise ValueError("A safe error code of at most 100 characters is required.")
-    quarantined_at = _utc_datetime(now)
-    try:
-        quarantined = db.execute(
-            update(EmailDigestDelivery)
-            .where(
-                EmailDigestDelivery.id == claim.delivery_id,
-                EmailDigestDelivery.status == "processing",
-                EmailDigestDelivery.claim_token == claim.claim_token,
-                EmailDigestDelivery.attempt_count == claim.attempt_count,
-            )
-            .values(
-                status="failed",
-                claim_token=None,
-                claim_expires_at=None,
-                next_attempt_at=None,
-                last_error_code=error_code,
-                last_error_category="unknown",
-                updated_at=quarantined_at,
-            )
-            .returning(EmailDigestDelivery.id)
-        ).scalar_one_or_none()
-        db.commit()
-        return quarantined is not None
-    except SQLAlchemyError:
-        db.rollback()
-        raise
-
-
 def _next_day_start(now: datetime) -> datetime:
     tomorrow = now.date() + timedelta(days=1)
     return datetime.combine(tomorrow, datetime.min.time(), timezone.utc)
@@ -472,6 +677,12 @@ def _insert_for_dialect(db: Session, table):
     if dialect_name == "sqlite":
         return sqlite_insert(table)
     raise ValueError(f"Unsupported database dialect for email persistence: {dialect_name}")
+
+
+def _stored_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def get_or_create_email_preferences(

@@ -268,6 +268,79 @@ class EmailResendQuotaReservation(Base):
     )
 
 
+class EmailGmailQuotaLock(Base):
+    __tablename__ = "email_gmail_quota_locks"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_email_gmail_quota_locks_singleton"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class EmailGmailQuotaReservation(Base):
+    __tablename__ = "email_gmail_quota_reservations"
+    __table_args__ = (
+        CheckConstraint(
+            "attempt_count > 0",
+            name="ck_email_gmail_quota_reservations_attempt_count",
+        ),
+        CheckConstraint(
+            "priority IN ('digest', 'essential')",
+            name="ck_email_gmail_quota_reservations_priority",
+        ),
+        CheckConstraint(
+            "status IN ('reserved', 'consumed', 'released')",
+            name="ck_email_gmail_quota_reservations_status",
+        ),
+        UniqueConstraint(
+            "delivery_id",
+            "attempt_count",
+            name="uq_email_gmail_quota_reservations_delivery_attempt",
+        ),
+        Index(
+            "ix_email_gmail_quota_reservations_status_created",
+            "status",
+            "created_at",
+        ),
+    )
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    delivery_id = Column(
+        BigInteger,
+        ForeignKey("email_digest_deliveries.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    attempt_count = Column(Integer, nullable=False)
+    priority = Column(String(16), nullable=False)
+    status = Column(
+        String(16),
+        nullable=False,
+        default="reserved",
+        server_default=text("'reserved'"),
+    )
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=text("CURRENT_TIMESTAMP"),
+    )
+
+
 class EmailUnsubscribeToken(Base):
     __tablename__ = "email_unsubscribe_tokens"
     __table_args__ = (

@@ -33,6 +33,8 @@ from app.email_service import (
 )
 from app.models.conference import (
     EmailDigestDelivery,
+    EmailGmailQuotaLock,
+    EmailGmailQuotaReservation,
     EmailResendQuotaReservation,
     EmailResendQuotaUsage,
     EmailUnsubscribeToken,
@@ -54,6 +56,8 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         User.__table__.create(self.engine)
         UserEmailPreference.__table__.create(self.engine)
         EmailDigestDelivery.__table__.create(self.engine)
+        EmailGmailQuotaLock.__table__.create(self.engine)
+        EmailGmailQuotaReservation.__table__.create(self.engine)
         EmailResendQuotaUsage.__table__.create(self.engine)
         EmailResendQuotaReservation.__table__.create(self.engine)
         EmailUnsubscribeToken.__table__.create(self.engine)
@@ -125,8 +129,7 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
             "retry_max": timedelta(minutes=2),
         }
         options.update(kwargs)
-        with patch("app.email_service.runtime_environment", return_value="staging"):
-            return EmailDeliveryService(**options)
+        return EmailDeliveryService(**options)
 
     @staticmethod
     def accepted_response(message_id="re_test_message_123"):
@@ -659,6 +662,12 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         delivery = self.db.query(EmailDigestDelivery).one()
         self.assertEqual(delivery.status, "sent")
         self.assertEqual(delivery.provider_message_id, result.provider_message_id)
+        gmail_reservation = self.db.query(EmailGmailQuotaReservation).one()
+        self.assertEqual(gmail_reservation.status, "consumed")
+        self.assertEqual(
+            self.db.query(EmailResendQuotaUsage).count(),
+            0,
+        )
 
     def test_smtp_authentication_error_is_permanent_and_safe(self):
         smtp = Mock()
@@ -804,22 +813,16 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
             "RESEND_FROM_EMAIL": self.sender,
             "EMAIL_RETRY_ENCRYPTION_KEY": self.retry_encryption_key,
         }
-        with (
-            patch(
-                "app.email_service.get_setting",
-                side_effect=lambda name, default="": settings.get(name, default),
-            ),
-            patch("app.email_service.runtime_environment", return_value="staging"),
+        with patch(
+            "app.email_service.get_setting",
+            side_effect=lambda name, default="": settings.get(name, default),
         ):
             service = create_email_delivery_service(self.db)
         self.assertEqual(service._provider, "smtp")
         settings["EMAIL_PROVIDER"] = "resend"
-        with (
-            patch(
-                "app.email_service.get_setting",
-                side_effect=lambda name, default="": settings.get(name, default),
-            ),
-            patch("app.email_service.runtime_environment", return_value="staging"),
+        with patch(
+            "app.email_service.get_setting",
+            side_effect=lambda name, default="": settings.get(name, default),
         ):
             resend_selected = create_email_delivery_service(self.db)
         self.assertEqual(resend_selected._provider, "resend")
@@ -861,66 +864,117 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         smtp_factory.assert_not_called()
 
-    def test_production_rejects_smtp_provider_and_quarantines_legacy_snapshot(self):
-        with patch("app.email_service.runtime_environment", return_value="production"):
-            with self.assertRaises(EmailConfigurationError):
-                EmailDeliveryService(self.db, provider="smtp")
-
-        now = datetime(2030, 7, 10, 12, 0, tzinfo=timezone.utc)
-        delivery = create_or_get_email_delivery(
-            self.db,
-            self.user_id,
-            "daily_deadline",
-            "daily:legacy-smtp-snapshot",
-        )
-        snapshot = {
-            "version": 1,
-            "provider": "smtp",
-            "quota_priority": "digest",
-            "smtp_message_id": "<legacy@example.test>",
-            "user_id": str(self.user_id),
-            "stream_type": "daily_deadline",
-            "logical_key": delivery.logical_key,
-            "payload": {
-                "from": "noreply@example.test",
-                "to": ["user@example.test"],
-                "subject": "Legacy retry",
-                "html": "<p>Legacy retry</p>",
-                "text": "Legacy retry",
-            },
-            "unsubscribe_token_hash": None,
+    def test_production_factory_sends_and_retries_with_gmail_smtp(self):
+        settings = {
+            "EMAIL_PROVIDER": "smtp",
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_USE_TLS": "true",
+            "SMTP_USERNAME": "confcal-test@gmail.com",
+            "SMTP_PASSWORD": "fake-app-password-for-tests",
+            "SMTP_FROM_EMAIL": "confcal-test@gmail.com",
+            "RESEND_API_KEY": self.api_key,
+            "RESEND_FROM_EMAIL": self.sender,
+            "EMAIL_RETRY_ENCRYPTION_KEY": self.retry_encryption_key,
+            "EMAIL_RETRY_ENCRYPTION_PREVIOUS_KEYS": "",
         }
-        smtp_service = self.create_smtp_service()
-        encrypted_snapshot = smtp_service._retry_cipher().encrypt(
-            json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
-        ).decode("ascii")
-        delivery.status = "failed"
-        delivery.attempt_count = 1
-        delivery.first_attempt_at = now
-        delivery.next_attempt_at = now
-        delivery.retry_payload_encrypted = encrypted_snapshot
-        self.db.commit()
+        smtp_before_submission = Mock()
+        smtp_before_submission.ehlo.side_effect = OSError("connection interrupted")
+        smtp_after_retry = Mock()
+        smtp_after_retry.send_message.return_value = {}
 
-        post = Mock()
-        with patch("app.email_service.runtime_environment", return_value="production"):
-            production_service = self.create_service(post)
-        with patch("app.email_service.smtplib.SMTP") as smtp_factory:
-            result = production_service.retry_delivery(
-                delivery.id,
-                now=now + timedelta(minutes=1),
+        with (
+            patch.dict("os.environ", {"CONFCAL_ENV": "production"}),
+            patch(
+                "app.email_service.get_setting",
+                side_effect=lambda name, default="": settings.get(name, default),
+            ),
+            patch(
+                "app.email_service.smtplib.SMTP",
+                side_effect=[smtp_before_submission, smtp_after_retry],
+            ) as smtp_factory,
+        ):
+            service = create_email_delivery_service(self.db)
+            first = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:production-smtp-quota",
+                self.context,
+                [],
+                now=datetime(2030, 7, 10, 12, 0, tzinfo=timezone.utc),
+            )
+            retry = service.retry_delivery(
+                first.delivery_id,
+                now=first.retry_at,
             )
 
-        self.db.refresh(delivery)
-        self.assertEqual(result.status, "outcome_unknown")
+        self.assertEqual(first.status, "retry_scheduled")
+        self.assertEqual(retry.status, "sent")
+        self.assertEqual(smtp_factory.call_count, 2)
+        self.assertEqual(smtp_factory.call_args_list[0].args[:2], ("smtp.gmail.com", 587))
+        self.assertEqual(smtp_factory.call_args_list[1].args[:2], ("smtp.gmail.com", 587))
+        smtp_after_retry.starttls.assert_called_once()
         self.assertEqual(
-            result.error_code,
-            "smtp_provider_disabled_in_production",
+            self.db.query(EmailGmailQuotaReservation)
+            .filter_by(status="consumed")
+            .count(),
+            1,
         )
-        self.assertEqual(delivery.status, "failed")
-        self.assertIsNone(delivery.next_attempt_at)
-        self.assertEqual(delivery.retry_payload_encrypted, encrypted_snapshot)
-        post.assert_not_called()
-        smtp_factory.assert_not_called()
+        self.assertEqual(
+            self.db.query(EmailGmailQuotaReservation)
+            .filter_by(status="released")
+            .count(),
+            1,
+        )
+        self.assertEqual(self.db.query(EmailResendQuotaUsage).count(), 0)
+
+    def test_smtp_transport_uses_configured_host_and_port(self):
+        settings = {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_PORT": "2525",
+            "SMTP_USE_TLS": "true",
+        }
+        smtp = Mock()
+        smtp.send_message.return_value = {}
+        service = self.create_smtp_service()
+
+        with (
+            patch(
+                "app.email_service.get_setting",
+                side_effect=lambda name, default="": settings.get(name, default),
+            ),
+            patch("app.email_service.smtplib.SMTP", return_value=smtp) as smtp_factory,
+        ):
+            result = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:smtp-configured-endpoint",
+                self.context,
+                [],
+            )
+
+        self.assertEqual(result.status, "sent")
+        self.assertEqual(smtp_factory.call_args.args[:2], ("smtp.example.test", 2525))
+        smtp.starttls.assert_called_once()
+
+    def test_smtp_transport_rejects_disabled_tls(self):
+        settings = {"SMTP_USE_TLS": "false"}
+        service = self.create_smtp_service()
+
+        with patch(
+            "app.email_service.get_setting",
+            side_effect=lambda name, default="": settings.get(name, default),
+        ):
+            with self.assertRaisesRegex(EmailConfigurationError, "must be true"):
+                service.send_daily_deadline_digest(
+                    self.user_id,
+                    "user@example.test",
+                    "daily:smtp-tls-required",
+                    self.context,
+                    [],
+                )
+
+        self.assertEqual(self.db.query(EmailDigestDelivery).count(), 0)
 
     def test_missing_credentials_fail_before_claim_or_provider_request(self):
         post = Mock()

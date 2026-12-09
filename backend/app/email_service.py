@@ -19,7 +19,7 @@ from sqlalchemy import Text, Uuid, column, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.config import get_setting, runtime_environment
+from app.config import get_setting
 from app.email_delivery import (
     EmailDeliveryClaim,
     EmailQuotaPriority,
@@ -27,11 +27,12 @@ from app.email_delivery import (
     claim_email_delivery,
     create_or_get_email_delivery,
     defer_email_delivery_for_quota,
+    finalize_gmail_smtp_email_quota_reservation,
     finalize_resend_email_quota_reservation,
     finalize_exhausted_email_delivery,
     mark_email_delivery_failed,
     mark_email_delivery_sent,
-    quarantine_email_delivery,
+    reserve_gmail_smtp_email_quota,
     reserve_resend_email_quota,
     store_email_retry_payload,
 )
@@ -150,17 +151,12 @@ class EmailDeliveryService:
         smtp_from_email: str | None = None,
     ):
         self._db = db
-        self._production_environment = runtime_environment() == "production"
         configured_provider = (
             provider if provider is not None else get_setting("EMAIL_PROVIDER", "resend")
         )
         self._provider = configured_provider.strip().lower()
         if self._provider not in {"resend", "smtp"}:
             raise EmailConfigurationError("EMAIL_PROVIDER must be 'resend' or 'smtp'.")
-        if self._production_environment and self._provider != "resend":
-            raise EmailConfigurationError(
-                "Only Resend is permitted as the production email provider."
-            )
         self._api_key = (
             api_key if api_key is not None else get_setting("RESEND_API_KEY", "")
         ).strip()
@@ -182,6 +178,9 @@ class EmailDeliveryService:
             if smtp_from_email is not None
             else get_setting("SMTP_FROM_EMAIL", "")
         ).strip()
+        self._smtp_host = SMTP_HOST
+        self._smtp_port = SMTP_PORT
+        self._smtp_use_tls = True
         self._post = post if post is not None else requests.post
         self._request_timeout = request_timeout
         self._retry_base = retry_base
@@ -445,11 +444,7 @@ class EmailDeliveryService:
                 provider_for_delivery = _snapshot_provider(pending_snapshot)
             except EmailRetryPayloadError:
                 pass
-        quarantine_smtp_snapshot = (
-            self._production_environment and provider_for_delivery == "smtp"
-        )
-        if not quarantine_smtp_snapshot:
-            self._ensure_configuration(provider_for_delivery)
+        self._ensure_configuration(provider_for_delivery)
 
         claim = claim_email_delivery(
             self._db,
@@ -479,24 +474,6 @@ class EmailDeliveryService:
                 delivery.id,
                 "failed",
                 error_code=delivery.last_error_code,
-            )
-
-        if quarantine_smtp_snapshot:
-            if not quarantine_email_delivery(
-                self._db,
-                claim,
-                "smtp_provider_disabled_in_production",
-                now=current_time,
-            ):
-                return EmailDeliveryResult(
-                    delivery.id,
-                    "outcome_unknown",
-                    error_code="delivery_claim_lost_during_smtp_quarantine",
-                )
-            return EmailDeliveryResult(
-                delivery.id,
-                "outcome_unknown",
-                error_code="smtp_provider_disabled_in_production",
             )
 
         self._db.refresh(delivery)
@@ -671,12 +648,67 @@ class EmailDeliveryService:
                 )
 
         if provider == "smtp":
+            quota_reservation = reserve_gmail_smtp_email_quota(
+                self._db,
+                delivery.id,
+                claim.attempt_count,
+                quota_priority,
+                now=current_time,
+            )
+            if not quota_reservation.allowed:
+                if (
+                    quota_reservation.retry_at is None
+                    or quota_reservation.error_code is None
+                ):
+                    raise RuntimeError(
+                        "A denied Gmail SMTP quota reservation needs a retry time."
+                    )
+                deferred = defer_email_delivery_for_quota(
+                    self._db,
+                    claim,
+                    quota_reservation.error_code,
+                    quota_reservation.retry_at,
+                    now=current_time,
+                )
+                if not deferred:
+                    return EmailDeliveryResult(
+                        delivery.id,
+                        "outcome_unknown",
+                        error_code="delivery_claim_lost_during_quota_deferral",
+                    )
+                return EmailDeliveryResult(
+                    delivery.id,
+                    "retry_scheduled",
+                    retry_at=quota_reservation.retry_at,
+                    error_code=quota_reservation.error_code,
+                )
+
+            quota_attempt_count = quota_reservation.reservation_attempt_count
+            if (
+                quota_attempt_count is None
+                or quota_reservation.reservation_status
+                not in {"reserved", "consumed"}
+            ):
+                raise RuntimeError(
+                    "An allowed Gmail SMTP submission needs a quota reservation."
+                )
             try:
                 provider_message_id = self._send_smtp_message(
                     payload,
                     smtp_message_id,
+                    before_submission=lambda: self._finalize_gmail_smtp_quota_reservation(
+                        delivery.id,
+                        quota_attempt_count,
+                        accepted=True,
+                    ),
                 )
             except _SMTPDeliveryFailure as failure:
+                if failure.uncertain or quota_reservation.reservation_is_new:
+                    self._finalize_gmail_smtp_quota_reservation(
+                        delivery.id,
+                        quota_attempt_count,
+                        accepted=failure.uncertain,
+                    )
                 return self._record_failure(
                     delivery.id,
                     claim,
@@ -688,6 +720,11 @@ class EmailDeliveryService:
                     unsubscribe_token_hash=token_hash,
                     provider=provider,
                 )
+            self._finalize_gmail_smtp_quota_reservation(
+                delivery.id,
+                quota_attempt_count,
+                accepted=True,
+            )
             return self._record_accepted_delivery(
                 delivery.id,
                 claim,
@@ -921,6 +958,23 @@ class EmailDeliveryService:
         if not finalized:
             raise RuntimeError("The Resend quota reservation could not be finalized.")
 
+    def _finalize_gmail_smtp_quota_reservation(
+        self,
+        delivery_id: int,
+        attempt_count: int,
+        accepted: bool,
+    ) -> None:
+        finalized = finalize_gmail_smtp_email_quota_reservation(
+            self._db,
+            delivery_id,
+            attempt_count,
+            accepted=accepted,
+        )
+        if not finalized:
+            raise RuntimeError(
+                "The Gmail SMTP quota reservation could not be finalized."
+            )
+
     def _from_email_for(self, provider: str) -> str:
         return self._smtp_from_email if provider == "smtp" else self._resend_from_email
 
@@ -929,18 +983,50 @@ class EmailDeliveryService:
             not self._api_key or not self._resend_from_email
         ):
             raise EmailConfigurationError("Resend email delivery is not configured.")
-        if provider == "smtp" and (
-            not self._smtp_username
-            or not self._smtp_password
-            or not self._smtp_from_email
-        ):
-            raise EmailConfigurationError("SMTP email delivery is not configured.")
+        if provider == "smtp":
+            self._configure_smtp_transport()
+            if (
+                not self._smtp_username
+                or not self._smtp_password
+                or not self._smtp_from_email
+            ):
+                raise EmailConfigurationError("SMTP email delivery is not configured.")
         self._retry_cipher()
+
+    def _configure_smtp_transport(self) -> None:
+        host = get_setting("SMTP_HOST", SMTP_HOST).strip()
+        port_value = get_setting("SMTP_PORT", str(SMTP_PORT)).strip()
+        use_tls_value = get_setting("SMTP_USE_TLS", "true").strip().lower()
+        if not host:
+            raise EmailConfigurationError("SMTP_HOST must not be empty.")
+        try:
+            port = int(port_value)
+        except ValueError:
+            raise EmailConfigurationError(
+                "SMTP_PORT must be an integer from 1 to 65535."
+            ) from None
+        if not 1 <= port <= 65535:
+            raise EmailConfigurationError(
+                "SMTP_PORT must be an integer from 1 to 65535."
+            )
+        if use_tls_value not in {"true", "false"}:
+            raise EmailConfigurationError(
+                "SMTP_USE_TLS must be 'true' or 'false'."
+            )
+        if use_tls_value != "true":
+            raise EmailConfigurationError(
+                "SMTP_USE_TLS must be true for Gmail SMTP."
+            )
+
+        self._smtp_host = host
+        self._smtp_port = port
+        self._smtp_use_tls = True
 
     def _send_smtp_message(
         self,
         payload: dict,
         message_id: str | None,
+        before_submission: Callable[[], None] | None = None,
     ) -> str:
         message = EmailMessage()
         message["From"] = payload["from"]
@@ -956,14 +1042,17 @@ class EmailDeliveryService:
         submission_started = False
         try:
             smtp = smtplib.SMTP(
-                SMTP_HOST,
-                SMTP_PORT,
+                self._smtp_host,
+                self._smtp_port,
                 timeout=self._request_timeout[1],
             )
             smtp.ehlo()
-            smtp.starttls(context=ssl.create_default_context())
+            if self._smtp_use_tls:
+                smtp.starttls(context=ssl.create_default_context())
             smtp.ehlo()
             smtp.login(self._smtp_username, self._smtp_password)
+            if before_submission is not None:
+                before_submission()
             submission_started = True
             refused_recipients = smtp.send_message(
                 message,

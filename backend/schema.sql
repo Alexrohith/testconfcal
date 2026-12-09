@@ -468,6 +468,37 @@ CREATE TABLE email_resend_quota_reservations (
 CREATE INDEX ix_email_resend_quota_reservations_day_status
     ON email_resend_quota_reservations (period_day, status);
 
+CREATE TABLE email_gmail_quota_locks (
+    id INTEGER PRIMARY KEY,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_email_gmail_quota_locks_singleton CHECK (id = 1)
+);
+
+INSERT INTO email_gmail_quota_locks (id) VALUES (1);
+
+CREATE TABLE email_gmail_quota_reservations (
+    id BIGSERIAL PRIMARY KEY,
+    delivery_id BIGINT NOT NULL
+        REFERENCES email_digest_deliveries(id)
+        ON DELETE CASCADE,
+    attempt_count INTEGER NOT NULL,
+    priority VARCHAR(16) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'reserved',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_email_gmail_quota_reservations_attempt_count
+        CHECK (attempt_count > 0),
+    CONSTRAINT ck_email_gmail_quota_reservations_priority
+        CHECK (priority IN ('digest', 'essential')),
+    CONSTRAINT ck_email_gmail_quota_reservations_status
+        CHECK (status IN ('reserved', 'consumed', 'released')),
+    CONSTRAINT uq_email_gmail_quota_reservations_delivery_attempt
+        UNIQUE (delivery_id, attempt_count)
+);
+
+CREATE INDEX ix_email_gmail_quota_reservations_status_created
+    ON email_gmail_quota_reservations (status, created_at);
+
 CREATE TABLE email_unsubscribe_tokens (
     id BIGSERIAL PRIMARY KEY,
     user_id UUID NOT NULL
@@ -492,6 +523,8 @@ ALTER TABLE user_email_preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_digest_deliveries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_resend_quota_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_resend_quota_reservations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_gmail_quota_locks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_gmail_quota_reservations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_unsubscribe_tokens ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY deadline_reminders_select_own
@@ -557,6 +590,8 @@ REVOKE ALL ON TABLE user_email_preferences, email_digest_deliveries
     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE email_resend_quota_usage, email_resend_quota_reservations
     FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE email_gmail_quota_locks, email_gmail_quota_reservations
+    FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE email_unsubscribe_tokens
     FROM PUBLIC, anon, authenticated;
 GRANT SELECT, DELETE ON TABLE deadline_reminders TO authenticated;
@@ -576,6 +611,8 @@ REVOKE ALL ON SEQUENCE deadline_reminders_id_seq FROM PUBLIC, anon, authenticate
 REVOKE ALL ON SEQUENCE user_notifications_id_seq FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE email_digest_deliveries_id_seq FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE email_resend_quota_reservations_id_seq
+    FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON SEQUENCE email_gmail_quota_reservations_id_seq
     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE email_unsubscribe_tokens_id_seq FROM PUBLIC, anon, authenticated;
 GRANT USAGE, SELECT ON SEQUENCE deadline_reminders_id_seq TO authenticated;

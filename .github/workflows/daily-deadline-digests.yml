@@ -42,7 +42,13 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           CONFCAL_ENV: production
-          EMAIL_PROVIDER: resend
+          EMAIL_PROVIDER: smtp
+          SMTP_HOST: smtp.gmail.com
+          SMTP_PORT: '587'
+          SMTP_USE_TLS: 'true'
+          SMTP_USERNAME: dexteralexx27@gmail.com
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM_EMAIL: dexteralexx27@gmail.com
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RESEND_FROM_EMAIL: ${{ secrets.RESEND_FROM_EMAIL }}
           EMAIL_RETRY_ENCRYPTION_KEY: ${{ secrets.EMAIL_RETRY_ENCRYPTION_KEY }}

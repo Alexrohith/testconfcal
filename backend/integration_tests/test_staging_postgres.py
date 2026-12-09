@@ -46,19 +46,10 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
         ):
             raise RuntimeError("Staging database URL does not match the approved project.")
 
-        from sqlalchemy import Column, Table, Text, Uuid
-        from app.database import Base, engine
+        from app.database import engine
 
         if engine.url != configured_url or engine.dialect.name != "postgresql":
             raise RuntimeError("The SQLAlchemy engine does not match the validated staging URL.")
-
-        Table(
-            "users",
-            Base.metadata,
-            Column("id", Uuid(as_uuid=True), primary_key=True),
-            Column("email", Text, nullable=False),
-            extend_existing=True,
-        )
 
         try:
             with engine.connect() as connection:
@@ -107,6 +98,8 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
         self._conferences = []
         self._extra_users = []
         self._sync_run = None
+        self._quota_periods = []
+        self._quota_delivery_ids = []
 
         with self.engine.begin() as connection:
             connection.execute(
@@ -171,6 +164,113 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
                     ),
                     {"id": user_id, "email": email},
                 )
+            for period_type, period_start in self._quota_periods:
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM public.email_resend_quota_usage
+                        WHERE period_type = :period_type
+                          AND period_start = :period_start
+                        """
+                    ),
+                    {
+                        "period_type": period_type,
+                        "period_start": period_start,
+                    },
+                )
+        if self._quota_periods or self._quota_delivery_ids:
+            with self.engine.connect() as connection:
+                for period_type, period_start in self._quota_periods:
+                    remaining = connection.execute(
+                        text(
+                            """
+                            SELECT count(*)
+                            FROM public.email_resend_quota_usage
+                            WHERE period_type = :period_type
+                              AND period_start = :period_start
+                            """
+                        ),
+                        {
+                            "period_type": period_type,
+                            "period_start": period_start,
+                        },
+                    ).scalar_one()
+                    if remaining:
+                        raise AssertionError(
+                            "Staging quota usage cleanup could not be verified."
+                        )
+                remaining_deliveries = connection.execute(
+                    text(
+                        """
+                        SELECT count(*)
+                        FROM public.email_digest_deliveries
+                        WHERE user_id = :user_id
+                          AND logical_key LIKE :logical_key_prefix
+                        """
+                    ),
+                    {
+                        "user_id": self.user_id,
+                        "logical_key_prefix": (
+                            f"phase10c-quota-{self.marker}-%"
+                        ),
+                    },
+                ).scalar_one()
+                if remaining_deliveries:
+                    raise AssertionError(
+                        "Staging quota delivery cleanup could not be verified."
+                    )
+
+    def test_migration_012_gmail_quota_schema_is_installed(self):
+        with self.engine.connect() as connection:
+            state = connection.execute(
+                text(
+                    """
+                    SELECT
+                        to_regclass('public.email_resend_quota_usage') IS NOT NULL,
+                        to_regclass('public.email_resend_quota_reservations') IS NOT NULL,
+                        to_regclass('public.email_gmail_quota_locks') IS NOT NULL,
+                        to_regclass('public.email_gmail_quota_reservations') IS NOT NULL,
+                        EXISTS (
+                            SELECT 1
+                            FROM public.email_gmail_quota_locks
+                            WHERE id = 1
+                        ),
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_class
+                            WHERE oid = 'public.email_resend_quota_usage'::regclass
+                              AND relrowsecurity
+                        ),
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_class
+                            WHERE oid = 'public.email_resend_quota_reservations'::regclass
+                              AND relrowsecurity
+                        ),
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_class
+                            WHERE oid = 'public.email_gmail_quota_locks'::regclass
+                              AND relrowsecurity
+                        ),
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_class
+                            WHERE oid = 'public.email_gmail_quota_reservations'::regclass
+                              AND relrowsecurity
+                        ),
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_constraint
+                            WHERE conname = 'ck_email_digest_deliveries_stream_type'
+                              AND conrelid = 'public.email_digest_deliveries'::regclass
+                              AND pg_get_constraintdef(oid) LIKE '%transactional%'
+                        )
+                    """
+                )
+            ).one()
+
+        self.assertEqual(tuple(state), (True,) * 10)
 
     def _conference_values(self):
         from scripts.import_conferences import SOURCE_FIELDS
@@ -206,6 +306,76 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
             last_verified=date.today(),
         )
         return values
+
+    def _cleanup_auth_user_fixtures(self, connection, fixtures):
+        for user_id, email in fixtures:
+            connection.execute(
+                text("DELETE FROM auth.users WHERE id = :id AND email = :email"),
+                {"id": user_id, "email": email},
+            )
+            connection.execute(
+                text("DELETE FROM public.users WHERE id = :id AND email = :email"),
+                {"id": user_id, "email": email},
+            )
+
+        auth_remaining = sum(
+            connection.execute(
+                text(
+                    "SELECT count(*) FROM auth.users "
+                    "WHERE id = :id AND email = :email"
+                ),
+                {"id": user_id, "email": email},
+            ).scalar_one()
+            for user_id, email in fixtures
+        )
+        public_remaining = sum(
+            connection.execute(
+                text(
+                    "SELECT count(*) FROM public.users "
+                    "WHERE id = :id AND email = :email"
+                ),
+                {"id": user_id, "email": email},
+            ).scalar_one()
+            for user_id, email in fixtures
+        )
+        self.assertEqual(auth_remaining, 0)
+        self.assertEqual(public_remaining, 0)
+
+    def test_auth_user_fixture_cleanup_removes_auth_and_public_rows(self):
+        user_id = uuid4()
+        email = f"phase10c+{uuid4().hex}@example.invalid"
+        metadata = (
+            '{"full_name":"Phase 10C Cleanup",'
+            '"avatar_url":"https://example.invalid/avatar"}'
+        )
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO auth.users (id, email, raw_user_meta_data)
+                    VALUES (:id, :email, CAST(:metadata AS jsonb))
+                    """
+                ),
+                {"id": user_id, "email": email, "metadata": metadata},
+            )
+            auth_count = connection.execute(
+                text(
+                    "SELECT count(*) FROM auth.users "
+                    "WHERE id = :id AND email = :email"
+                ),
+                {"id": user_id, "email": email},
+            ).scalar_one()
+            public_count = connection.execute(
+                text(
+                    "SELECT count(*) FROM public.users "
+                    "WHERE id = :id AND email = :email"
+                ),
+                {"id": user_id, "email": email},
+            ).scalar_one()
+            self.assertEqual(auth_count, 1)
+            self.assertEqual(public_count, 1)
+
+            self._cleanup_auth_user_fixtures(connection, [(user_id, email)])
 
     def test_preflight_is_staging_postgresql_with_utc_and_privileged_role(self):
         self.assertTrue(self.database_name)
@@ -270,8 +440,10 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(retrieved.updated_at, initial.updated_at)
 
     def test_auth_user_provisioning_trigger_and_preference_defaults(self):
-        user_id = uuid4()
-        email = f"phase10c+{uuid4().hex}@example.invalid"
+        opt_out_user_id = uuid4()
+        opt_out_email = f"phase10c+{uuid4().hex}@example.invalid"
+        new_user_id = uuid4()
+        new_user_email = f"phase10c+{uuid4().hex}@example.invalid"
         metadata = '{"full_name":"Phase 10C Trigger","avatar_url":"https://example.invalid/avatar"}'
         with self.engine.begin() as connection:
             connection.execute(
@@ -281,7 +453,35 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
                     VALUES (:id, :email, CAST(:metadata AS jsonb))
                     """
                 ),
-                {"id": user_id, "email": email, "metadata": metadata},
+                {
+                    "id": opt_out_user_id,
+                    "email": opt_out_email,
+                    "metadata": metadata,
+                },
+            )
+            connection.execute(
+                text(
+                    """
+                    UPDATE public.user_email_preferences
+                    SET daily_deadline_digest_enabled = FALSE,
+                        weekly_new_conference_digest_enabled = FALSE
+                    WHERE user_id = :id
+                    """
+                ),
+                {"id": opt_out_user_id},
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO auth.users (id, email, raw_user_meta_data)
+                    VALUES (:id, :email, CAST(:metadata AS jsonb))
+                    """
+                ),
+                {
+                    "id": new_user_id,
+                    "email": new_user_email,
+                    "metadata": metadata,
+                },
             )
             provisioned = connection.execute(
                 text(
@@ -290,7 +490,7 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
                     FROM public.users WHERE id = :id
                     """
                 ),
-                {"id": user_id},
+                {"id": new_user_id},
             ).one()
             preferences = connection.execute(
                 text(
@@ -300,27 +500,32 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
                     FROM public.user_email_preferences WHERE user_id = :id
                     """
                 ),
-                {"id": user_id},
+                {"id": new_user_id},
             ).one()
-            self.assertEqual(provisioned.email, email)
+            existing_opt_out = connection.execute(
+                text(
+                    """
+                    SELECT daily_deadline_digest_enabled,
+                           weekly_new_conference_digest_enabled
+                    FROM public.user_email_preferences WHERE user_id = :id
+                    """
+                ),
+                {"id": opt_out_user_id},
+            ).one()
+            self._cleanup_auth_user_fixtures(
+                connection,
+                [
+                    (opt_out_user_id, opt_out_email),
+                    (new_user_id, new_user_email),
+                ],
+            )
+            self.assertEqual(provisioned.email, new_user_email)
             self.assertEqual(provisioned.name, "Phase 10C Trigger")
             self.assertEqual(provisioned.avatar_url, "https://example.invalid/avatar")
             self.assertTrue(preferences.daily_deadline_digest_enabled)
             self.assertTrue(preferences.weekly_new_conference_digest_enabled)
-            connection.execute(
-                text("DELETE FROM auth.users WHERE id = :id AND email = :email"),
-                {"id": user_id, "email": email},
-            )
-            remaining = connection.execute(
-                text(
-                    """
-                    SELECT count(*) FROM public.users
-                    WHERE id = :id AND email = :email
-                    """
-                ),
-                {"id": user_id, "email": email},
-            ).scalar_one()
-            self.assertEqual(remaining, 0)
+            self.assertFalse(existing_opt_out.daily_deadline_digest_enabled)
+            self.assertFalse(existing_opt_out.weekly_new_conference_digest_enabled)
 
     def test_email_preference_read_update_and_updated_at_trigger(self):
         from app.email_delivery import (
@@ -480,6 +685,94 @@ class StagingPostgreSQLIntegrationTests(unittest.TestCase):
         claims = [outcome[1] for outcome in outcomes]
         self.assertEqual(len(set(backend_pids)), 2)
         self.assertEqual(sum(claim is not None for claim in claims), 1)
+
+    def test_concurrent_quota_reservations_are_atomic_across_postgres_connections(self):
+        from app.email_delivery import (
+            RESEND_DAILY_DIGEST_LIMIT,
+            reserve_resend_email_quota,
+        )
+        from app.models.conference import (
+            EmailDigestDelivery,
+            EmailResendQuotaUsage,
+        )
+
+        quota_time = datetime(
+            5000 + int(self.marker[:8], 16) % 4000,
+            6,
+            15,
+            12,
+            tzinfo=timezone.utc,
+        )
+        day_start = quota_time.date()
+        month_start = day_start.replace(day=1)
+        with self.session_factory() as session:
+            if (
+                session.get(EmailResendQuotaUsage, ("day", day_start)) is not None
+                or session.get(
+                    EmailResendQuotaUsage,
+                    ("month", month_start),
+                )
+                is not None
+            ):
+                self.fail("The isolated staging quota period is already in use.")
+
+        with self.session_factory() as session:
+            deliveries = [
+                EmailDigestDelivery(
+                    user_id=self.user_id,
+                    stream_type="daily_deadline",
+                    logical_key=f"phase10c-quota-{self.marker}-{index}",
+                )
+                for index in range(RESEND_DAILY_DIGEST_LIMIT + 4)
+            ]
+            session.add_all(deliveries)
+            session.commit()
+            delivery_ids = [delivery.id for delivery in deliveries]
+        self._quota_periods = [("day", day_start), ("month", month_start)]
+        self._quota_delivery_ids = delivery_ids
+
+        with self.session_factory() as session:
+            for delivery_id in delivery_ids[: RESEND_DAILY_DIGEST_LIMIT - 1]:
+                result = reserve_resend_email_quota(
+                    session,
+                    delivery_id,
+                    attempt_count=1,
+                    priority="digest",
+                    now=quota_time,
+                )
+                self.assertTrue(result.allowed)
+
+        barrier = threading.Barrier(4)
+
+        def reserve(delivery_id):
+            with self.session_factory() as session:
+                backend_pid = session.execute(
+                    text("SELECT pg_backend_pid()")
+                ).scalar_one()
+                barrier.wait(timeout=15)
+                result = reserve_resend_email_quota(
+                    session,
+                    delivery_id,
+                    attempt_count=1,
+                    priority="digest",
+                    now=quota_time,
+                )
+                return backend_pid, result.allowed
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [
+                executor.submit(reserve, delivery_id)
+                for delivery_id in delivery_ids[
+                    RESEND_DAILY_DIGEST_LIMIT - 1 :
+                    RESEND_DAILY_DIGEST_LIMIT + 3
+                ]
+            ]
+            outcomes = [future.result(timeout=30) for future in futures]
+
+        backend_pids = [outcome[0] for outcome in outcomes]
+        allowed = [outcome[1] for outcome in outcomes]
+        self.assertEqual(len(set(backend_pids)), 4)
+        self.assertEqual(sum(allowed), 1)
 
     def test_unsubscribe_token_creation_validation_and_revocation(self):
         from app.email_delivery import update_email_preferences
