@@ -1,9 +1,14 @@
 import hashlib
 import json
+import logging
 import random
+import smtplib
+import ssl
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.utils import make_msgid
 from typing import Literal
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID
@@ -14,15 +19,20 @@ from sqlalchemy import Text, Uuid, column, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.config import get_setting
+from app.config import get_setting, runtime_environment
 from app.email_delivery import (
     EmailDeliveryClaim,
+    EmailQuotaPriority,
     MAX_EMAIL_DELIVERY_ATTEMPTS,
     claim_email_delivery,
     create_or_get_email_delivery,
+    defer_email_delivery_for_quota,
+    finalize_resend_email_quota_reservation,
     finalize_exhausted_email_delivery,
     mark_email_delivery_failed,
     mark_email_delivery_sent,
+    quarantine_email_delivery,
+    reserve_resend_email_quota,
     store_email_retry_payload,
 )
 from app.email_templates import (
@@ -47,6 +57,9 @@ from app.models.conference import (
 
 RESEND_API_URL = "https://api.resend.com/emails"
 RESEND_IDEMPOTENCY_RETRY_WINDOW = timedelta(hours=23)
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 587
+_logger = logging.getLogger(__name__)
 _PREFERENCE_FIELDS = {
     "daily_deadline": (
         "daily_deadline_digest_enabled",
@@ -86,6 +99,21 @@ class EmailRetryPayloadError(RuntimeError):
     pass
 
 
+class _SMTPDeliveryFailure(RuntimeError):
+    def __init__(
+        self,
+        error_code: str,
+        error_category: str,
+        retry: bool,
+        uncertain: bool = False,
+    ):
+        super().__init__(error_code)
+        self.error_code = error_code
+        self.error_category = error_category
+        self.retry = retry
+        self.uncertain = uncertain
+
+
 @dataclass(frozen=True)
 class EmailDeliveryResult:
     delivery_id: int
@@ -102,7 +130,7 @@ class _PreparedEmail:
     unsubscribe_token_hash: str | None = None
 
 
-class ResendEmailDeliveryService:
+class EmailDeliveryService:
     def __init__(
         self,
         db: Session,
@@ -116,13 +144,43 @@ class ResendEmailDeliveryService:
         retry_encryption_key: str | None = None,
         max_attempts: int = MAX_EMAIL_DELIVERY_ATTEMPTS,
         retry_encryption_previous_keys: Sequence[str] | None = None,
+        provider: str | None = None,
+        smtp_username: str | None = None,
+        smtp_password: str | None = None,
+        smtp_from_email: str | None = None,
     ):
         self._db = db
+        self._production_environment = runtime_environment() == "production"
+        configured_provider = (
+            provider if provider is not None else get_setting("EMAIL_PROVIDER", "resend")
+        )
+        self._provider = configured_provider.strip().lower()
+        if self._provider not in {"resend", "smtp"}:
+            raise EmailConfigurationError("EMAIL_PROVIDER must be 'resend' or 'smtp'.")
+        if self._production_environment and self._provider != "resend":
+            raise EmailConfigurationError(
+                "Only Resend is permitted as the production email provider."
+            )
         self._api_key = (
             api_key if api_key is not None else get_setting("RESEND_API_KEY", "")
         ).strip()
-        self._from_email = (
+        self._resend_from_email = (
             from_email if from_email is not None else get_setting("RESEND_FROM_EMAIL", "")
+        ).strip()
+        self._smtp_username = (
+            smtp_username
+            if smtp_username is not None
+            else get_setting("SMTP_USERNAME", "")
+        ).strip()
+        self._smtp_password = (
+            smtp_password
+            if smtp_password is not None
+            else get_setting("SMTP_PASSWORD", "")
+        )
+        self._smtp_from_email = (
+            smtp_from_email
+            if smtp_from_email is not None
+            else get_setting("SMTP_FROM_EMAIL", "")
         ).strip()
         self._post = post if post is not None else requests.post
         self._request_timeout = request_timeout
@@ -213,6 +271,7 @@ class ResendEmailDeliveryService:
         logical_key: str,
         message: RenderedEmail,
         now: datetime | None = None,
+        quota_priority: EmailQuotaPriority = "essential",
     ) -> EmailDeliveryResult:
         def prepare(current_time: datetime) -> _PreparedEmail:
             _utc_datetime(current_time)
@@ -225,6 +284,7 @@ class ResendEmailDeliveryService:
             logical_key,
             prepare,
             now,
+            quota_priority=quota_priority,
         )
 
     def _send_digest_email(
@@ -275,6 +335,7 @@ class ResendEmailDeliveryService:
             logical_key,
             prepare,
             now,
+            quota_priority="digest",
         )
 
     def _send(
@@ -285,8 +346,11 @@ class ResendEmailDeliveryService:
         logical_key: str,
         prepare: Callable[[datetime], _PreparedEmail],
         now: datetime | None,
+        quota_priority: EmailQuotaPriority = "essential",
     ) -> EmailDeliveryResult:
-        self._ensure_configuration()
+        if quota_priority not in {"digest", "essential"}:
+            raise ValueError("Unsupported email quota priority.")
+        self._ensure_configuration(self._provider)
         if (
             not isinstance(recipient_email, str)
             or not recipient_email.strip()
@@ -306,6 +370,7 @@ class ResendEmailDeliveryService:
             prepare,
             current_time,
             initial_recipient_email=recipient_email.strip(),
+            quota_priority=quota_priority,
         )
 
     def retry_delivery(
@@ -313,7 +378,7 @@ class ResendEmailDeliveryService:
         delivery_id: int,
         now: datetime | None = None,
     ) -> EmailDeliveryResult:
-        self._ensure_configuration()
+        self._retry_cipher()
         current_time = _utc_datetime(now)
         delivery = self._db.get(EmailDigestDelivery, delivery_id)
         if delivery is None:
@@ -359,6 +424,7 @@ class ResendEmailDeliveryService:
         prepare: Callable[[datetime], _PreparedEmail] | None,
         current_time: datetime,
         initial_recipient_email: str | None = None,
+        quota_priority: EmailQuotaPriority = "essential",
     ) -> EmailDeliveryResult:
         if delivery.status == "sent":
             return EmailDeliveryResult(
@@ -366,6 +432,24 @@ class ResendEmailDeliveryService:
                 "already_sent",
                 delivery.provider_message_id,
             )
+
+        expired_processing_claim = (
+            delivery.status == "processing"
+            and delivery.claim_expires_at is not None
+            and _stored_utc(delivery.claim_expires_at) <= current_time
+        )
+        provider_for_delivery = self._provider
+        if delivery.retry_payload_encrypted:
+            try:
+                pending_snapshot = self._decrypt_retry_payload(delivery)
+                provider_for_delivery = _snapshot_provider(pending_snapshot)
+            except EmailRetryPayloadError:
+                pass
+        quarantine_smtp_snapshot = (
+            self._production_environment and provider_for_delivery == "smtp"
+        )
+        if not quarantine_smtp_snapshot:
+            self._ensure_configuration(provider_for_delivery)
 
         claim = claim_email_delivery(
             self._db,
@@ -397,24 +481,30 @@ class ResendEmailDeliveryService:
                 error_code=delivery.last_error_code,
             )
 
-        self._db.refresh(delivery)
-        if claim.attempt_count > 1 and _idempotency_window_expired(
-            delivery.first_attempt_at,
-            current_time,
-        ):
-            return self._record_failure(
-                delivery.id,
+        if quarantine_smtp_snapshot:
+            if not quarantine_email_delivery(
+                self._db,
                 claim,
-                "resend_idempotency_window_expired",
-                "unknown",
-                current_time,
-                retry=False,
-                uncertain=True,
+                "smtp_provider_disabled_in_production",
+                now=current_time,
+            ):
+                return EmailDeliveryResult(
+                    delivery.id,
+                    "outcome_unknown",
+                    error_code="delivery_claim_lost_during_smtp_quarantine",
+                )
+            return EmailDeliveryResult(
+                delivery.id,
+                "outcome_unknown",
+                error_code="smtp_provider_disabled_in_production",
             )
 
-        if claim.attempt_count > 1:
+        self._db.refresh(delivery)
+        if claim.attempt_count > 1 or delivery.retry_payload_encrypted:
             try:
                 snapshot = self._decrypt_retry_payload(delivery)
+                provider = _snapshot_provider(snapshot)
+                quota_priority = _snapshot_quota_priority(snapshot)
             except EmailRetryPayloadError:
                 return self._record_failure(
                     delivery.id,
@@ -424,6 +514,33 @@ class ResendEmailDeliveryService:
                     current_time,
                     retry=False,
                     uncertain=True,
+                )
+            token_hash = snapshot.get("unsubscribe_token_hash")
+            if expired_processing_claim and provider == "smtp":
+                return self._record_failure(
+                    delivery.id,
+                    claim,
+                    "smtp_expired_processing_outcome_unknown",
+                    "unknown",
+                    current_time,
+                    retry=False,
+                    uncertain=True,
+                    unsubscribe_token_hash=token_hash,
+                    provider=provider,
+                )
+            if provider == "resend" and _idempotency_window_expired(
+                delivery.first_attempt_at,
+                current_time,
+            ):
+                return self._record_failure(
+                    delivery.id,
+                    claim,
+                    "resend_idempotency_window_expired",
+                    "unknown",
+                    current_time,
+                    retry=False,
+                    uncertain=True,
+                    provider=provider,
                 )
             eligible, ineligible_reason = self._retry_is_allowed(
                 delivery,
@@ -440,10 +557,12 @@ class ResendEmailDeliveryService:
                     retry=False,
                     uncertain=False,
                     unsubscribe_token_hash=snapshot.get("unsubscribe_token_hash"),
+                    provider=provider,
                 )
             payload = snapshot["payload"]
-            token_hash = snapshot.get("unsubscribe_token_hash")
+            smtp_message_id = snapshot.get("smtp_message_id")
         else:
+            provider = self._provider
             if prepare is None:
                 return self._record_failure(
                     delivery.id,
@@ -495,7 +614,7 @@ class ResendEmailDeliveryService:
 
             token_hash = prepared.unsubscribe_token_hash
             payload = {
-                "from": self._from_email,
+                "from": self._from_email_for(provider),
                 "to": [initial_recipient_email],
                 "subject": prepared.message.subject,
                 "html": prepared.message.html,
@@ -506,8 +625,12 @@ class ResendEmailDeliveryService:
                     "List-Unsubscribe": f"<{prepared.list_unsubscribe_url}>",
                     "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
                 }
+            smtp_message_id = make_msgid() if provider == "smtp" else None
             snapshot = {
                 "version": 1,
+                "provider": provider,
+                "quota_priority": quota_priority,
+                "smtp_message_id": smtp_message_id,
                 "user_id": str(delivery.user_id),
                 "stream_type": delivery.stream_type,
                 "logical_key": delivery.logical_key,
@@ -538,6 +661,7 @@ class ResendEmailDeliveryService:
                     retry=False,
                     uncertain=False,
                     unsubscribe_token_hash=prepared.unsubscribe_token_hash,
+                    provider=provider,
                 )
             if not stored:
                 return EmailDeliveryResult(
@@ -545,6 +669,72 @@ class ResendEmailDeliveryService:
                     "outcome_unknown",
                     error_code="delivery_claim_lost_before_send",
                 )
+
+        if provider == "smtp":
+            try:
+                provider_message_id = self._send_smtp_message(
+                    payload,
+                    smtp_message_id,
+                )
+            except _SMTPDeliveryFailure as failure:
+                return self._record_failure(
+                    delivery.id,
+                    claim,
+                    failure.error_code,
+                    failure.error_category,
+                    current_time,
+                    retry=failure.retry,
+                    uncertain=failure.uncertain,
+                    unsubscribe_token_hash=token_hash,
+                    provider=provider,
+                )
+            return self._record_accepted_delivery(
+                delivery.id,
+                claim,
+                provider_message_id,
+                current_time,
+                provider_name="Gmail SMTP",
+            )
+
+        quota_reservation = reserve_resend_email_quota(
+            self._db,
+            delivery.id,
+            claim.attempt_count,
+            quota_priority,
+            now=_current_quota_time(),
+        )
+        if not quota_reservation.allowed:
+            if quota_reservation.retry_at is None or quota_reservation.error_code is None:
+                raise RuntimeError("A denied Resend quota reservation needs a retry time.")
+            deferred = defer_email_delivery_for_quota(
+                self._db,
+                claim,
+                quota_reservation.error_code,
+                quota_reservation.retry_at,
+                now=current_time,
+            )
+            if not deferred:
+                return EmailDeliveryResult(
+                    delivery.id,
+                    "outcome_unknown",
+                    error_code="delivery_claim_lost_during_quota_deferral",
+                )
+            return EmailDeliveryResult(
+                delivery.id,
+                "retry_scheduled",
+                retry_at=quota_reservation.retry_at,
+                error_code=quota_reservation.error_code,
+            )
+
+        quota_attempt_count = quota_reservation.reservation_attempt_count
+        quota_reservation_needs_finalization = (
+            quota_reservation.reservation_status == "reserved"
+        )
+        if (
+            quota_attempt_count is None
+            or quota_reservation.reservation_status not in {"reserved", "consumed"}
+        ):
+            raise RuntimeError("An allowed Resend submission needs a quota reservation.")
 
         idempotency_key = _idempotency_key(
             delivery.user_id,
@@ -564,6 +754,13 @@ class ResendEmailDeliveryService:
                 allow_redirects=False,
             )
         except requests.RequestException:
+            if quota_reservation_needs_finalization:
+                self._finalize_quota_reservation(
+                    delivery.id,
+                    claim,
+                    accepted=True,
+                    attempt_count=quota_attempt_count,
+                )
             return self._record_failure(
                 delivery.id,
                 claim,
@@ -573,12 +770,20 @@ class ResendEmailDeliveryService:
                 retry=True,
                 uncertain=True,
                 unsubscribe_token_hash=token_hash,
+                provider=provider,
             )
 
         status_code = response.status_code
         if 200 <= status_code < 300:
             provider_message_id = _provider_message_id(response)
             if provider_message_id is None:
+                if quota_reservation_needs_finalization:
+                    self._finalize_quota_reservation(
+                        delivery.id,
+                        claim,
+                        accepted=True,
+                        attempt_count=quota_attempt_count,
+                    )
                 return self._record_failure(
                     delivery.id,
                     claim,
@@ -588,32 +793,29 @@ class ResendEmailDeliveryService:
                     retry=True,
                     uncertain=True,
                     unsubscribe_token_hash=token_hash,
+                    provider=provider,
                 )
-            try:
-                recorded = mark_email_delivery_sent(
-                    self._db,
-                    claim,
-                    provider_message_id=provider_message_id,
-                    now=current_time,
-                )
-            except SQLAlchemyError:
-                raise EmailDeliveryOutcomeUnknown(
-                    "Resend accepted the email, but the ledger update failed. "
-                    "Retry only with the same logical delivery key.",
-                ) from None
-            if not recorded:
-                return EmailDeliveryResult(
-                    delivery.id,
-                    "outcome_unknown",
-                    error_code="delivery_claim_lost_after_acceptance",
-                )
-            return EmailDeliveryResult(
+            return self._record_accepted_delivery(
                 delivery.id,
-                "sent",
+                claim,
                 provider_message_id=provider_message_id,
+                now=current_time,
+                provider_name="Resend",
+                quota_attempt_count=(
+                    quota_attempt_count
+                    if quota_reservation_needs_finalization
+                    else None
+                ),
             )
 
         if status_code == 429:
+            if quota_reservation_needs_finalization:
+                self._finalize_quota_reservation(
+                    delivery.id,
+                    claim,
+                    accepted=False,
+                    attempt_count=quota_attempt_count,
+                )
             return self._record_failure(
                 delivery.id,
                 claim,
@@ -623,8 +825,16 @@ class ResendEmailDeliveryService:
                 retry=True,
                 uncertain=False,
                 unsubscribe_token_hash=token_hash,
+                provider=provider,
             )
         if status_code == 408 or status_code >= 500:
+            if quota_reservation_needs_finalization:
+                self._finalize_quota_reservation(
+                    delivery.id,
+                    claim,
+                    accepted=True,
+                    attempt_count=quota_attempt_count,
+                )
             return self._record_failure(
                 delivery.id,
                 claim,
@@ -634,6 +844,14 @@ class ResendEmailDeliveryService:
                 retry=True,
                 uncertain=True,
                 unsubscribe_token_hash=token_hash,
+                provider=provider,
+            )
+        if quota_reservation_needs_finalization:
+            self._finalize_quota_reservation(
+                delivery.id,
+                claim,
+                accepted=False,
+                attempt_count=quota_attempt_count,
             )
         return self._record_failure(
             delivery.id,
@@ -644,12 +862,164 @@ class ResendEmailDeliveryService:
             retry=False,
             uncertain=False,
             unsubscribe_token_hash=token_hash,
+            provider=provider,
         )
 
-    def _ensure_configuration(self) -> None:
-        if not self._api_key or not self._from_email:
+    def _record_accepted_delivery(
+        self,
+        delivery_id: int,
+        claim: EmailDeliveryClaim,
+        provider_message_id: str,
+        now: datetime,
+        provider_name: str,
+        quota_attempt_count: int | None = None,
+    ) -> EmailDeliveryResult:
+        try:
+            if quota_attempt_count is not None:
+                self._finalize_quota_reservation(
+                    delivery_id,
+                    claim,
+                    accepted=True,
+                    attempt_count=quota_attempt_count,
+                )
+            recorded = mark_email_delivery_sent(
+                self._db,
+                claim,
+                provider_message_id=provider_message_id,
+                now=now,
+            )
+        except SQLAlchemyError:
+            raise EmailDeliveryOutcomeUnknown(
+                f"{provider_name} accepted the email, but the ledger or quota update failed. "
+                "Retry only with the same logical delivery key.",
+            ) from None
+        if not recorded:
+            return EmailDeliveryResult(
+                delivery_id,
+                "outcome_unknown",
+                error_code="delivery_claim_lost_after_acceptance",
+            )
+        return EmailDeliveryResult(
+            delivery_id,
+            "sent",
+            provider_message_id=provider_message_id,
+        )
+
+    def _finalize_quota_reservation(
+        self,
+        delivery_id: int,
+        claim: EmailDeliveryClaim,
+        accepted: bool,
+        attempt_count: int | None = None,
+    ) -> None:
+        finalized = finalize_resend_email_quota_reservation(
+            self._db,
+            delivery_id,
+            attempt_count or claim.attempt_count,
+            accepted=accepted,
+        )
+        if not finalized:
+            raise RuntimeError("The Resend quota reservation could not be finalized.")
+
+    def _from_email_for(self, provider: str) -> str:
+        return self._smtp_from_email if provider == "smtp" else self._resend_from_email
+
+    def _ensure_configuration(self, provider: str) -> None:
+        if provider == "resend" and (
+            not self._api_key or not self._resend_from_email
+        ):
             raise EmailConfigurationError("Resend email delivery is not configured.")
+        if provider == "smtp" and (
+            not self._smtp_username
+            or not self._smtp_password
+            or not self._smtp_from_email
+        ):
+            raise EmailConfigurationError("SMTP email delivery is not configured.")
         self._retry_cipher()
+
+    def _send_smtp_message(
+        self,
+        payload: dict,
+        message_id: str | None,
+    ) -> str:
+        message = EmailMessage()
+        message["From"] = payload["from"]
+        message["To"] = payload["to"][0]
+        message["Subject"] = payload["subject"]
+        message["Message-ID"] = message_id or make_msgid()
+        message.set_content(payload["text"])
+        message.add_alternative(payload["html"], subtype="html")
+        for header_name, header_value in payload.get("headers", {}).items():
+            message[header_name] = header_value
+
+        smtp = None
+        submission_started = False
+        try:
+            smtp = smtplib.SMTP(
+                SMTP_HOST,
+                SMTP_PORT,
+                timeout=self._request_timeout[1],
+            )
+            smtp.ehlo()
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+            smtp.login(self._smtp_username, self._smtp_password)
+            submission_started = True
+            refused_recipients = smtp.send_message(
+                message,
+                from_addr=payload["from"],
+                to_addrs=payload["to"],
+            )
+            if refused_recipients:
+                failure = _smtp_refusal_failure(refused_recipients)
+                raise failure
+        except smtplib.SMTPAuthenticationError:
+            raise _SMTPDeliveryFailure(
+                "smtp_authentication_failed",
+                "permanent",
+                retry=False,
+            ) from None
+        except smtplib.SMTPRecipientsRefused as exc:
+            raise _smtp_refusal_failure(exc.recipients) from None
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
+            raise _smtp_response_failure(exc.smtp_code) from None
+        except smtplib.SMTPResponseException as exc:
+            raise _smtp_response_failure(exc.smtp_code) from None
+        except (smtplib.SMTPServerDisconnected, OSError, TimeoutError):
+            if submission_started:
+                raise _SMTPDeliveryFailure(
+                    "smtp_delivery_uncertain",
+                    "unknown",
+                    retry=False,
+                    uncertain=True,
+                ) from None
+            raise _SMTPDeliveryFailure(
+                "smtp_connection_failed",
+                "transient",
+                retry=True,
+            ) from None
+        except _SMTPDeliveryFailure:
+            raise
+        except smtplib.SMTPException:
+            if submission_started:
+                raise _SMTPDeliveryFailure(
+                    "smtp_delivery_uncertain",
+                    "unknown",
+                    retry=False,
+                    uncertain=True,
+                ) from None
+            raise _SMTPDeliveryFailure(
+                "smtp_protocol_failed",
+                "permanent",
+                retry=False,
+            ) from None
+        finally:
+            if smtp is not None:
+                try:
+                    smtp.close()
+                except OSError:
+                    _logger.warning("SMTP connection close failed")
+        return str(message["Message-ID"])
 
     def _retry_cipher(self) -> MultiFernet:
         if not self._retry_encryption_key:
@@ -701,17 +1071,19 @@ class ResendEmailDeliveryService:
         now: datetime,
     ) -> tuple[bool, str]:
         preference_config = _PREFERENCE_FIELDS.get(delivery.stream_type)
-        if preference_config is None:
+        if preference_config is None and delivery.stream_type != "transactional":
             return False, "unsupported_email_stream"
-        preference_field, unsubscribe_stream = preference_config
-        enabled = (
-            self._db.query(getattr(UserEmailPreference, preference_field))
-            .filter(UserEmailPreference.user_id == delivery.user_id)
-            .scalar()
-        )
-        if enabled is not True:
-            self._db.commit()
-            return False, "email_preference_disabled"
+        unsubscribe_stream = None
+        if preference_config is not None:
+            preference_field, unsubscribe_stream = preference_config
+            enabled = (
+                self._db.query(getattr(UserEmailPreference, preference_field))
+                .filter(UserEmailPreference.user_id == delivery.user_id)
+                .scalar()
+            )
+            if enabled is not True:
+                self._db.commit()
+                return False, "email_preference_disabled"
 
         payload = snapshot["payload"]
         recipients = payload.get("to")
@@ -732,6 +1104,9 @@ class ResendEmailDeliveryService:
 
         token_hash = snapshot.get("unsubscribe_token_hash")
         if token_hash is not None:
+            if unsubscribe_stream is None:
+                self._db.commit()
+                return False, "retry_payload_unavailable"
             active_token = (
                 self._db.query(EmailUnsubscribeToken.id)
                 .filter(
@@ -774,6 +1149,7 @@ class ResendEmailDeliveryService:
         retry: bool,
         uncertain: bool,
         unsubscribe_token_hash: str | None = None,
+        provider: str = "resend",
     ) -> EmailDeliveryResult:
         should_retry = retry and claim.attempt_count < self._max_attempts
         retry_at = None
@@ -795,7 +1171,8 @@ class ResendEmailDeliveryService:
                     self._retry_max,
                 )
                 if (
-                    proposed_retry_at
+                    provider == "resend"
+                    and proposed_retry_at
                     >= first_attempt_at + RESEND_IDEMPOTENCY_RETRY_WINDOW
                 ):
                     should_retry = False
@@ -830,12 +1207,64 @@ class ResendEmailDeliveryService:
         )
 
 
+class ResendEmailDeliveryService(EmailDeliveryService):
+    def __init__(self, db: Session, *args, **kwargs):
+        kwargs["provider"] = "resend"
+        super().__init__(db, *args, **kwargs)
+
+
+def create_email_delivery_service(db: Session) -> EmailDeliveryService:
+    provider = get_setting("EMAIL_PROVIDER", "resend").strip().lower() or "resend"
+    return EmailDeliveryService(db, provider=provider)
+
+
+def _snapshot_provider(snapshot: dict) -> str:
+    provider = snapshot.get("provider", "resend")
+    if not isinstance(provider, str) or provider not in {"resend", "smtp"}:
+        raise EmailRetryPayloadError("Retry payload is unavailable.")
+    return provider
+
+
+def _snapshot_quota_priority(snapshot: dict) -> EmailQuotaPriority:
+    priority = snapshot.get("quota_priority", "digest")
+    if not isinstance(priority, str) or priority not in {"digest", "essential"}:
+        raise EmailRetryPayloadError("Retry payload is unavailable.")
+    return priority
+
+
+def _smtp_response_failure(status_code: int) -> _SMTPDeliveryFailure:
+    if 400 <= status_code < 500:
+        return _SMTPDeliveryFailure(
+            f"smtp_rejected_{status_code}",
+            "transient",
+            retry=True,
+        )
+    return _SMTPDeliveryFailure(
+        f"smtp_rejected_{status_code}",
+        "permanent",
+        retry=False,
+    )
+
+
+def _smtp_refusal_failure(refused_recipients: dict) -> _SMTPDeliveryFailure:
+    for refusal in refused_recipients.values():
+        if isinstance(refusal, tuple) and refusal:
+            status_code = refusal[0]
+            if isinstance(status_code, int):
+                return _smtp_response_failure(status_code)
+    return _smtp_response_failure(550)
+
+
 def _utc_datetime(value: datetime | None) -> datetime:
     if value is None:
         return datetime.now(timezone.utc)
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("Email delivery timestamps must include a timezone.")
     return value.astimezone(timezone.utc)
+
+
+def _current_quota_time() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _canonical_app_origin(app_url: str) -> str:

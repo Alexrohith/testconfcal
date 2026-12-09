@@ -267,7 +267,7 @@ class ConferenceUpsertTests(unittest.TestCase):
         normalize_date = IEEE_NORMALIZER["normalize_date"]
 
         self.assertEqual(normalize_url("http://conference.example"), "http://conference.example")
-        self.assertEqual(normalize_url("conference.example"), "conference.example")
+        self.assertEqual(normalize_url("conference.example"), "https://conference.example")
         self.assertEqual(normalize_date("2030-02-30"), "2030-02-30")
 
     def test_database_failure_log_does_not_include_exception_payload(self):

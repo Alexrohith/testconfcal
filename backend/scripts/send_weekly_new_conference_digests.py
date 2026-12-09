@@ -27,7 +27,7 @@ from app.email_service import (
     EmailConfigurationError,
     EmailDeliveryOutcomeUnknown,
     EmailDeliveryResult,
-    ResendEmailDeliveryService,
+    create_email_delivery_service,
 )
 from app.email_templates import EmailConference, EmailTemplateContext
 from app.models.conference import Conference, UserEmailPreference
@@ -181,7 +181,7 @@ def process_weekly_new_conference_digests(
     service = (
         email_service
         if email_service is not None
-        else ResendEmailDeliveryService(db)
+        else create_email_delivery_service(db)
     )
     frontend_origin = (
         app_url

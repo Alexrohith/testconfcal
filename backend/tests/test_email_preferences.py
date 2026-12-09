@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -51,6 +52,26 @@ class EmailPreferencesApiTests(unittest.TestCase):
     def tearDown(self):
         self.client.close()
         self.engine.dispose()
+
+    def test_default_on_migration_changes_defaults_without_updating_rows(self):
+        migration_path = (
+            Path(__file__).resolve().parents[1]
+            / "migrations"
+            / "010_email_digests_default_on.sql"
+        )
+        migration = " ".join(
+            migration_path.read_text(encoding="utf-8").upper().split()
+        )
+
+        self.assertIn(
+            "ALTER COLUMN DAILY_DEADLINE_DIGEST_ENABLED SET DEFAULT TRUE",
+            migration,
+        )
+        self.assertIn(
+            "ALTER COLUMN WEEKLY_NEW_CONFERENCE_DIGEST_ENABLED SET DEFAULT TRUE",
+            migration,
+        )
+        self.assertNotIn("UPDATE PUBLIC.USER_EMAIL_PREFERENCES", migration)
 
     def test_unauthenticated_requests_are_rejected(self):
         self.app.dependency_overrides.pop(get_current_user_id)

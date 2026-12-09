@@ -11,9 +11,10 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal
 from app.email_service import (
     EmailConfigurationError,
+    EmailDeliveryService,
     EmailDeliveryOutcomeUnknown,
     EmailDeliveryResult,
-    ResendEmailDeliveryService,
+    create_email_delivery_service,
 )
 from app.models.conference import EmailDigestDelivery
 from app.staging_worker_safety import (
@@ -41,7 +42,7 @@ class EmailRetrySummary:
 
 def process_email_delivery_retries(
     db: Session,
-    email_service: ResendEmailDeliveryService | None = None,
+    email_service: EmailDeliveryService | None = None,
     now: datetime | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     delivery_ids: Collection[int] | None = None,
@@ -100,7 +101,7 @@ def process_email_delivery_retries(
     service = (
         email_service
         if email_service is not None
-        else ResendEmailDeliveryService(db)
+        else create_email_delivery_service(db)
     )
     for delivery_id in selected_delivery_ids:
         result = service.retry_delivery(delivery_id, now=current_time)

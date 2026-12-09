@@ -17,6 +17,8 @@ from app.email_service import ResendEmailDeliveryService
 from app.models.conference import (
     Conference,
     EmailDigestDelivery,
+    EmailResendQuotaReservation,
+    EmailResendQuotaUsage,
     EmailUnsubscribeToken,
     User,
     UserEmailPreference,
@@ -63,6 +65,8 @@ class DailyDeadlineDigestWorkerTests(unittest.TestCase):
         Conference.__table__.create(self.engine)
         UserEmailPreference.__table__.create(self.engine)
         EmailDigestDelivery.__table__.create(self.engine)
+        EmailResendQuotaUsage.__table__.create(self.engine)
+        EmailResendQuotaReservation.__table__.create(self.engine)
         EmailUnsubscribeToken.__table__.create(self.engine)
 
         self.db = self.Session()

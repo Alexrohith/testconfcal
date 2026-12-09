@@ -61,6 +61,8 @@ jobs:
       - name: Send weekly new-conference digest
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CONFCAL_ENV: production
+          EMAIL_PROVIDER: resend
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RESEND_FROM_EMAIL: ${{ secrets.RESEND_FROM_EMAIL }}
           EMAIL_RETRY_ENCRYPTION_KEY: ${{ secrets.EMAIL_RETRY_ENCRYPTION_KEY }}

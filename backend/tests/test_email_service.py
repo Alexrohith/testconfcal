@@ -1,7 +1,9 @@
 import contextlib
 import hashlib
 import io
+import json
 import re
+import smtplib
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
@@ -14,21 +16,32 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.email_delivery import claim_email_delivery, create_or_get_email_delivery
+from app.email_delivery import (
+    RESEND_DAILY_DIGEST_LIMIT,
+    RESEND_DAILY_EMAIL_LIMIT,
+    RESEND_MONTHLY_EMAIL_LIMIT,
+    claim_email_delivery,
+    create_or_get_email_delivery,
+)
 from app.email_service import (
     EmailConfigurationError,
     EmailDeliveryOutcomeUnknown,
+    EmailDeliveryService,
     ResendEmailDeliveryService,
+    create_email_delivery_service,
     _retry_at,
 )
 from app.models.conference import (
     EmailDigestDelivery,
+    EmailResendQuotaReservation,
+    EmailResendQuotaUsage,
     EmailUnsubscribeToken,
     User,
     UserEmailPreference,
 )
-from app.email_templates import EmailConference, EmailTemplateContext
+from app.email_templates import EmailConference, EmailTemplateContext, RenderedEmail
 from app.email_unsubscribe import process_unsubscribe_token
+from scripts.retry_email_deliveries import process_email_delivery_retries
 
 
 class ResendEmailDeliveryServiceTests(unittest.TestCase):
@@ -41,6 +54,8 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         User.__table__.create(self.engine)
         UserEmailPreference.__table__.create(self.engine)
         EmailDigestDelivery.__table__.create(self.engine)
+        EmailResendQuotaUsage.__table__.create(self.engine)
+        EmailResendQuotaReservation.__table__.create(self.engine)
         EmailUnsubscribeToken.__table__.create(self.engine)
         self.db = Session(self.engine)
         self.user_id = uuid4()
@@ -96,6 +111,22 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         }
         options.update(kwargs)
         return ResendEmailDeliveryService(**options)
+
+    def create_smtp_service(self, **kwargs):
+        options = {
+            "db": self.db,
+            "provider": "smtp",
+            "smtp_username": "confcal-test@gmail.com",
+            "smtp_password": "fake-app-password-for-tests",
+            "smtp_from_email": "confcal-test@gmail.com",
+            "retry_encryption_key": self.retry_encryption_key,
+            "retry_encryption_previous_keys": (),
+            "retry_base": timedelta(seconds=30),
+            "retry_max": timedelta(minutes=2),
+        }
+        options.update(kwargs)
+        with patch("app.email_service.runtime_environment", return_value="staging"):
+            return EmailDeliveryService(**options)
 
     @staticmethod
     def accepted_response(message_id="re_test_message_123"):
@@ -202,6 +233,694 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         self.assertEqual(token_record.stream_type, "weekly_new_conference_digest")
         self.assertEqual(token_record.token_hash, hashlib.sha256(token.encode()).hexdigest())
         self.assertNotIn("user@example.test", payload["headers"]["List-Unsubscribe"])
+
+    def test_digest_quota_exhaustion_defers_without_losing_ledger_or_payload(self):
+        now = datetime(2030, 1, 1, 23, 30, tzinfo=timezone.utc)
+        self.db.add(
+            EmailResendQuotaUsage(
+                period_type="day",
+                period_start=now.date(),
+                used_count=85,
+                digest_count=85,
+            )
+        )
+        self.db.commit()
+        post = Mock(return_value=self.accepted_response())
+        service = self.create_service(post)
+
+        with patch("app.email_service.smtplib.SMTP") as smtp_factory:
+            with patch("app.email_service._current_quota_time", return_value=now):
+                result = service.send_daily_deadline_digest(
+                    self.user_id,
+                    "user@example.test",
+                    "daily:quota-deferred",
+                    self.context,
+                    [],
+                    now=now,
+                )
+                duplicate = service.send_daily_deadline_digest(
+                    self.user_id,
+                    "user@example.test",
+                    "daily:quota-deferred",
+                    self.context,
+                    [],
+                    now=now + timedelta(minutes=5),
+                )
+
+        self.assertEqual(result.status, "retry_scheduled")
+        self.assertEqual(
+            result.error_code,
+            "resend_daily_digest_target_reached",
+        )
+        self.assertEqual(
+            result.retry_at,
+            datetime(2030, 1, 2, tzinfo=timezone.utc),
+        )
+        self.assertEqual(duplicate.status, "retry_deferred")
+        self.assertEqual(self.db.query(EmailDigestDelivery).count(), 1)
+        delivery = self.db.query(EmailDigestDelivery).one()
+        self.assertEqual(delivery.status, "failed")
+        self.assertEqual(delivery.attempt_count, 0)
+        self.assertIsNotNone(delivery.next_attempt_at)
+        self.assertIsNotNone(delivery.retry_payload_encrypted)
+        self.assertIsNone(self.db.query(EmailUnsubscribeToken).one().revoked_at)
+        post.assert_not_called()
+        smtp_factory.assert_not_called()
+
+    def test_rendered_essential_email_uses_reserved_daily_capacity(self):
+        now = datetime(2030, 1, 1, 23, 30, tzinfo=timezone.utc)
+        self.db.add(
+            EmailResendQuotaUsage(
+                period_type="day",
+                period_start=now.date(),
+                used_count=85,
+                digest_count=85,
+            )
+        )
+        preferences = self.db.get(UserEmailPreference, self.user_id)
+        preferences.daily_deadline_digest_enabled = False
+        preferences.weekly_new_conference_digest_enabled = False
+        self.db.commit()
+        rate_limited = Mock()
+        rate_limited.status_code = 429
+        post = Mock(side_effect=[rate_limited, self.accepted_response()])
+        service = self.create_service(post)
+
+        with patch("app.email_service._current_quota_time", return_value=now):
+            result = service.send_rendered_email(
+                self.user_id,
+                "user@example.test",
+                "transactional",
+                "transactional:essential",
+                RenderedEmail("Essential notice", "<p>Notice</p>", "Notice"),
+                now=now,
+            )
+            delivery = self.db.query(EmailDigestDelivery).one()
+            retry = service.retry_delivery(delivery.id, now=result.retry_at)
+
+        self.assertEqual(result.status, "retry_scheduled")
+        self.assertEqual(retry.status, "sent")
+        daily_usage = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", now.date()),
+        )
+        self.assertEqual(daily_usage.used_count, 86)
+        self.assertEqual(daily_usage.digest_count, 85)
+        reservations = (
+            self.db.query(EmailResendQuotaReservation)
+            .order_by(EmailResendQuotaReservation.attempt_count)
+            .all()
+        )
+        self.assertEqual(
+            [(item.priority, item.status) for item in reservations],
+            [("essential", "released"), ("essential", "consumed")],
+        )
+        self.assertEqual(self.db.query(EmailUnsubscribeToken).count(), 0)
+        post.assert_called()
+        self.assertEqual(post.call_count, 2)
+
+    def _assert_quota_deferred_delivery_recovers(
+        self,
+        usage,
+        first_attempt_at,
+        retry_at,
+        expected_error_code,
+        logical_key,
+    ):
+        self.db.add(usage)
+        self.db.commit()
+        post = Mock(return_value=self.accepted_response())
+        service = self.create_service(post)
+
+        with patch(
+            "app.email_service._current_quota_time",
+            return_value=first_attempt_at,
+        ):
+            deferred = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                logical_key,
+                self.context,
+                [],
+                now=first_attempt_at,
+            )
+
+        delivery = self.db.query(EmailDigestDelivery).one()
+        retained_payload = delivery.retry_payload_encrypted
+        self.assertEqual(deferred.status, "retry_scheduled")
+        self.assertEqual(deferred.error_code, expected_error_code)
+        self.assertEqual(delivery.attempt_count, 0)
+        self.assertIsNotNone(retained_payload)
+        self.assertEqual(
+            delivery.next_attempt_at.replace(tzinfo=timezone.utc),
+            retry_at,
+        )
+        post.assert_not_called()
+
+        with (
+            patch(
+                "app.email_service._current_quota_time",
+                return_value=retry_at,
+            ),
+            patch("scripts.retry_email_deliveries.require_staging_worker_scope"),
+        ):
+            summary = process_email_delivery_retries(
+                self.db,
+                email_service=service,
+                now=retry_at,
+            )
+
+        self.db.refresh(delivery)
+        self.assertEqual(summary.processed_deliveries, 1)
+        self.assertEqual(summary.sent, 1)
+        self.assertEqual(delivery.status, "sent")
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertIsNone(delivery.retry_payload_encrypted)
+        reservation = self.db.query(EmailResendQuotaReservation).one()
+        self.assertEqual(reservation.status, "consumed")
+        self.assertEqual(reservation.attempt_count, 1)
+        post.assert_called_once()
+
+    def test_daily_quota_deferred_first_attempt_is_retried_after_reset(self):
+        first_attempt_at = datetime(2030, 7, 10, 23, 59, tzinfo=timezone.utc)
+        retry_at = datetime(2030, 7, 11, 0, 0, tzinfo=timezone.utc)
+        self._assert_quota_deferred_delivery_recovers(
+            EmailResendQuotaUsage(
+                period_type="day",
+                period_start=first_attempt_at.date(),
+                used_count=RESEND_DAILY_EMAIL_LIMIT,
+                digest_count=RESEND_DAILY_DIGEST_LIMIT,
+            ),
+            first_attempt_at,
+            retry_at,
+            "resend_daily_quota_exhausted",
+            "daily:deferred-retry-after-daily-reset",
+        )
+
+    def test_monthly_quota_deferred_first_attempt_is_retried_after_reset(self):
+        first_attempt_at = datetime(2030, 7, 31, 23, 59, tzinfo=timezone.utc)
+        retry_at = datetime(2030, 8, 1, 0, 0, tzinfo=timezone.utc)
+        self._assert_quota_deferred_delivery_recovers(
+            EmailResendQuotaUsage(
+                period_type="month",
+                period_start=first_attempt_at.date().replace(day=1),
+                used_count=RESEND_MONTHLY_EMAIL_LIMIT,
+                digest_count=RESEND_MONTHLY_EMAIL_LIMIT,
+            ),
+            first_attempt_at,
+            retry_at,
+            "resend_monthly_quota_exhausted",
+            "daily:deferred-retry-after-monthly-reset",
+        )
+
+    def test_retry_quota_exhaustion_waits_for_reset_and_reserves_again(self):
+        first_attempt_at = datetime(2030, 7, 10, 23, 59, tzinfo=timezone.utc)
+        next_day = datetime(2030, 7, 11, 0, 0, tzinfo=timezone.utc)
+        rate_limited = Mock()
+        rate_limited.status_code = 429
+        post = Mock(side_effect=[rate_limited, self.accepted_response()])
+        service = self.create_service(post)
+
+        with patch(
+            "app.email_service._current_quota_time",
+            return_value=first_attempt_at,
+        ):
+            first = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:retry-quota-reset",
+                self.context,
+                [],
+                now=first_attempt_at,
+            )
+
+        self.assertEqual(first.status, "retry_scheduled")
+        delivery = self.db.query(EmailDigestDelivery).one()
+        previous_day_usage = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", first_attempt_at.date()),
+        )
+        previous_day_usage.used_count = RESEND_DAILY_EMAIL_LIMIT
+        previous_day_usage.digest_count = RESEND_DAILY_DIGEST_LIMIT
+        self.db.commit()
+
+        with patch(
+            "app.email_service._current_quota_time",
+            return_value=first_attempt_at + timedelta(seconds=30),
+        ):
+            deferred = service.retry_delivery(
+                delivery.id,
+                now=first.retry_at,
+            )
+
+        self.assertEqual(deferred.status, "retry_scheduled")
+        self.assertEqual(deferred.error_code, "resend_daily_quota_exhausted")
+        self.assertEqual(post.call_count, 1)
+        self.db.refresh(delivery)
+        self.assertEqual(
+            delivery.next_attempt_at.replace(tzinfo=timezone.utc),
+            next_day,
+        )
+
+        with patch(
+            "app.email_service._current_quota_time",
+            return_value=next_day,
+        ):
+            recovered = service.retry_delivery(delivery.id, now=next_day)
+
+        self.assertEqual(recovered.status, "sent")
+        self.assertEqual(post.call_count, 2)
+        next_day_usage = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", next_day.date()),
+        )
+        self.assertEqual(next_day_usage.used_count, 1)
+        self.assertEqual(next_day_usage.digest_count, 1)
+        reservations = (
+            self.db.query(EmailResendQuotaReservation)
+            .order_by(EmailResendQuotaReservation.attempt_count)
+            .all()
+        )
+        self.assertEqual(
+            [(item.attempt_count, item.status) for item in reservations],
+            [(1, "released"), (2, "consumed")],
+        )
+
+    def test_digest_quota_uses_current_utc_day_after_worker_crosses_midnight(self):
+        worker_started_at = datetime(2030, 7, 10, 23, 59, tzinfo=timezone.utc)
+        reservation_time = datetime(2030, 7, 11, 0, 0, 5, tzinfo=timezone.utc)
+        self.db.add(
+            EmailResendQuotaUsage(
+                period_type="day",
+                period_start=worker_started_at.date(),
+                used_count=100,
+                digest_count=85,
+            )
+        )
+        self.db.commit()
+        post = Mock(return_value=self.accepted_response())
+        service = self.create_service(post)
+
+        with patch(
+            "app.email_service._current_quota_time",
+            return_value=reservation_time,
+        ):
+            result = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:midnight-rollover",
+                self.context,
+                [],
+                now=worker_started_at,
+            )
+
+        self.assertEqual(result.status, "sent")
+        previous_day = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", worker_started_at.date()),
+        )
+        current_day = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", reservation_time.date()),
+        )
+        self.assertEqual(previous_day.used_count, 100)
+        self.assertEqual(current_day.used_count, 1)
+        reservation = self.db.query(EmailResendQuotaReservation).one()
+        self.assertEqual(reservation.period_day, reservation_time.date())
+        self.assertEqual(
+            reservation.period_month,
+            reservation_time.date().replace(day=1),
+        )
+
+    def test_digest_quota_uses_current_utc_month_after_worker_crosses_month(self):
+        worker_started_at = datetime(2030, 1, 31, 23, 59, tzinfo=timezone.utc)
+        reservation_time = datetime(2030, 2, 1, 0, 0, 5, tzinfo=timezone.utc)
+        self.db.add(
+            EmailResendQuotaUsage(
+                period_type="month",
+                period_start=worker_started_at.date().replace(day=1),
+                used_count=3000,
+                digest_count=3000,
+            )
+        )
+        self.db.commit()
+        post = Mock(return_value=self.accepted_response())
+        service = self.create_service(post)
+
+        with patch(
+            "app.email_service._current_quota_time",
+            return_value=reservation_time,
+        ):
+            result = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:month-rollover",
+                self.context,
+                [],
+                now=worker_started_at,
+            )
+
+        self.assertEqual(result.status, "sent")
+        previous_month = self.db.get(
+            EmailResendQuotaUsage,
+            ("month", worker_started_at.date().replace(day=1)),
+        )
+        current_month = self.db.get(
+            EmailResendQuotaUsage,
+            ("month", reservation_time.date().replace(day=1)),
+        )
+        self.assertEqual(previous_month.used_count, 3000)
+        self.assertEqual(current_month.used_count, 1)
+        reservation = self.db.query(EmailResendQuotaReservation).one()
+        self.assertEqual(
+            reservation.period_day,
+            reservation_time.date(),
+        )
+        self.assertEqual(
+            reservation.period_month,
+            reservation_time.date().replace(day=1),
+        )
+
+    def test_smtp_sends_multipart_digest_and_records_acceptance(self):
+        smtp = Mock()
+        smtp.send_message.return_value = {}
+        smtp.close.side_effect = OSError("private socket detail")
+        service = self.create_smtp_service()
+
+        with self.assertLogs("app.email_service", level="WARNING") as log_output:
+            with patch(
+                "app.email_service.smtplib.SMTP",
+                return_value=smtp,
+            ) as smtp_factory:
+                result = service.send_daily_deadline_digest(
+                    self.user_id,
+                    "user@example.test",
+                    "daily:smtp-success",
+                    self.context,
+                    [
+                        EmailConference(
+                            conference_id=123,
+                            title="SMTP Conference",
+                            days_until_deadline=3,
+                            paper_deadline="2030-01-04",
+                        ),
+                    ],
+                )
+
+        self.assertEqual(result.status, "sent")
+        self.assertEqual(
+            log_output.output,
+            ["WARNING:app.email_service:SMTP connection close failed"],
+        )
+        self.assertTrue(result.provider_message_id.startswith("<"))
+        smtp_factory.assert_called_once_with("smtp.gmail.com", 587, timeout=20.0)
+        self.assertEqual(smtp.ehlo.call_count, 2)
+        smtp.starttls.assert_called_once()
+        smtp.login.assert_called_once_with(
+            "confcal-test@gmail.com",
+            "fake-app-password-for-tests",
+        )
+        smtp_message = smtp.send_message.call_args.args[0]
+        self.assertEqual(smtp_message["From"], "confcal-test@gmail.com")
+        self.assertEqual(smtp_message["To"], "user@example.test")
+        self.assertEqual(smtp_message["Message-ID"], result.provider_message_id)
+        self.assertEqual(smtp_message.get_content_type(), "multipart/alternative")
+        self.assertIn("SMTP Conference", smtp_message.get_body(("html",)).get_content())
+        self.assertIn("SMTP Conference", smtp_message.get_body(("plain",)).get_content())
+        self.assertEqual(
+            smtp_message["List-Unsubscribe-Post"],
+            "List-Unsubscribe=One-Click",
+        )
+        self.assertIn(
+            "<https://confcal.example/api/email-unsubscribe?token=",
+            smtp_message["List-Unsubscribe"],
+        )
+        smtp.send_message.assert_called_once()
+        delivery = self.db.query(EmailDigestDelivery).one()
+        self.assertEqual(delivery.status, "sent")
+        self.assertEqual(delivery.provider_message_id, result.provider_message_id)
+
+    def test_smtp_authentication_error_is_permanent_and_safe(self):
+        smtp = Mock()
+        smtp.login.side_effect = smtplib.SMTPAuthenticationError(
+            535,
+            b"private authentication response",
+        )
+        service = self.create_smtp_service()
+
+        with patch("app.email_service.smtplib.SMTP", return_value=smtp):
+            result = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:smtp-auth-failure",
+                self.context,
+                [],
+            )
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.error_code, "smtp_authentication_failed")
+        self.assertIsNone(result.retry_at)
+        self.assertNotIn("fake-app-password-for-tests", repr(result))
+        smtp.send_message.assert_not_called()
+        delivery = self.db.query(EmailDigestDelivery).one()
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertIsNotNone(self.db.query(EmailUnsubscribeToken).one().revoked_at)
+
+    def test_smtp_temporary_rejection_retries_but_permanent_rejection_does_not(self):
+        temporary_smtp = Mock()
+        temporary_smtp.send_message.side_effect = smtplib.SMTPDataError(
+            451,
+            b"temporary rejection",
+        )
+        accepted_smtp = Mock()
+        accepted_smtp.send_message.return_value = {}
+        permanent_smtp = Mock()
+        permanent_smtp.send_message.side_effect = smtplib.SMTPRecipientsRefused(
+            {"other@example.test": (550, b"permanent rejection")},
+        )
+        service = self.create_smtp_service()
+
+        with patch(
+            "app.email_service.smtplib.SMTP",
+            side_effect=[temporary_smtp, accepted_smtp, permanent_smtp],
+        ):
+            retry = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:smtp-temporary-rejection",
+                self.context,
+                [],
+            )
+            retry_message_id = (
+                temporary_smtp.send_message.call_args.args[0]["Message-ID"]
+            )
+            sent = service.retry_delivery(
+                self.db.query(EmailDigestDelivery).one().id,
+                now=retry.retry_at,
+            )
+            rejected = service.send_daily_deadline_digest(
+                self.other_user_id,
+                "other@example.test",
+                "daily:smtp-permanent-rejection",
+                self.context,
+                [],
+            )
+
+        self.assertEqual(retry.status, "retry_scheduled")
+        self.assertEqual(retry.error_code, "smtp_rejected_451")
+        self.assertEqual(sent.status, "sent")
+        self.assertEqual(
+            accepted_smtp.send_message.call_args.args[0]["Message-ID"],
+            retry_message_id,
+        )
+        self.assertEqual(rejected.status, "failed")
+        self.assertEqual(rejected.error_code, "smtp_rejected_550")
+        self.assertIsNone(rejected.retry_at)
+
+    def test_smtp_connection_failure_is_retryable_before_message_submission(self):
+        service = self.create_smtp_service()
+        retry_smtp = Mock()
+        retry_smtp.send_message.return_value = {}
+
+        with patch(
+            "app.email_service.smtplib.SMTP",
+            side_effect=[TimeoutError("connection timed out"), retry_smtp],
+        ) as smtp_factory:
+            result = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:smtp-connect-failure",
+                self.context,
+                [],
+            )
+            retry = service.retry_delivery(
+                self.db.query(EmailDigestDelivery).one().id,
+                now=result.retry_at,
+            )
+
+        self.assertEqual(result.status, "retry_scheduled")
+        self.assertEqual(result.error_code, "smtp_connection_failed")
+        self.assertIsNotNone(result.retry_at)
+        self.assertEqual(retry.status, "sent")
+        smtp_factory.assert_called()
+        self.assertEqual(smtp_factory.call_count, 2)
+        retry_smtp.send_message.assert_called_once()
+
+    def test_smtp_uncertain_send_is_not_retried(self):
+        smtp = Mock()
+        smtp.send_message.side_effect = smtplib.SMTPServerDisconnected(
+            "connection lost during submission",
+        )
+        service = self.create_smtp_service()
+
+        with patch("app.email_service.smtplib.SMTP", return_value=smtp):
+            result = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:smtp-uncertain",
+                self.context,
+                [],
+            )
+            retry = service.retry_delivery(
+                self.db.query(EmailDigestDelivery).one().id,
+            )
+
+        self.assertEqual(result.status, "outcome_unknown")
+        self.assertEqual(result.error_code, "smtp_delivery_uncertain")
+        self.assertIsNone(result.retry_at)
+        self.assertEqual(retry.status, "failed")
+        smtp.send_message.assert_called_once()
+        delivery = self.db.query(EmailDigestDelivery).one()
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertIsNone(delivery.retry_payload_encrypted)
+
+    def test_provider_factory_selects_smtp_and_legacy_resend_snapshots_stay_resend(self):
+        settings = {
+            "EMAIL_PROVIDER": "smtp",
+            "SMTP_USERNAME": "confcal-test@gmail.com",
+            "SMTP_PASSWORD": "fake-app-password-for-tests",
+            "SMTP_FROM_EMAIL": "confcal-test@gmail.com",
+            "RESEND_API_KEY": self.api_key,
+            "RESEND_FROM_EMAIL": self.sender,
+            "EMAIL_RETRY_ENCRYPTION_KEY": self.retry_encryption_key,
+        }
+        with (
+            patch(
+                "app.email_service.get_setting",
+                side_effect=lambda name, default="": settings.get(name, default),
+            ),
+            patch("app.email_service.runtime_environment", return_value="staging"),
+        ):
+            service = create_email_delivery_service(self.db)
+        self.assertEqual(service._provider, "smtp")
+        settings["EMAIL_PROVIDER"] = "resend"
+        with (
+            patch(
+                "app.email_service.get_setting",
+                side_effect=lambda name, default="": settings.get(name, default),
+            ),
+            patch("app.email_service.runtime_environment", return_value="staging"),
+        ):
+            resend_selected = create_email_delivery_service(self.db)
+        self.assertEqual(resend_selected._provider, "resend")
+
+        post = Mock(side_effect=requests.Timeout("response unavailable"))
+        resend_service = self.create_service(post)
+        first = resend_service.send_daily_deadline_digest(
+            self.user_id,
+            "user@example.test",
+            "daily:legacy-resend-retry",
+            self.context,
+            [],
+        )
+        delivery = self.db.query(EmailDigestDelivery).one()
+        snapshot = json.loads(
+            resend_service._retry_cipher().decrypt(
+                delivery.retry_payload_encrypted.encode("ascii"),
+            ).decode("utf-8"),
+        )
+        snapshot.pop("provider")
+        snapshot.pop("smtp_message_id")
+        delivery.retry_payload_encrypted = resend_service._retry_cipher().encrypt(
+            json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
+        ).decode("ascii")
+        self.db.commit()
+
+        post.side_effect = None
+        post.return_value = self.accepted_response("re_legacy_retry")
+        smtp_service = self.create_smtp_service(
+            api_key=self.api_key,
+            from_email=self.sender,
+            post=post,
+        )
+        with patch("app.email_service.smtplib.SMTP") as smtp_factory:
+            result = smtp_service.retry_delivery(delivery.id, now=first.retry_at)
+
+        self.assertEqual(result.status, "sent")
+        self.assertEqual(result.provider_message_id, "re_legacy_retry")
+        self.assertEqual(post.call_count, 2)
+        smtp_factory.assert_not_called()
+
+    def test_production_rejects_smtp_provider_and_quarantines_legacy_snapshot(self):
+        with patch("app.email_service.runtime_environment", return_value="production"):
+            with self.assertRaises(EmailConfigurationError):
+                EmailDeliveryService(self.db, provider="smtp")
+
+        now = datetime(2030, 7, 10, 12, 0, tzinfo=timezone.utc)
+        delivery = create_or_get_email_delivery(
+            self.db,
+            self.user_id,
+            "daily_deadline",
+            "daily:legacy-smtp-snapshot",
+        )
+        snapshot = {
+            "version": 1,
+            "provider": "smtp",
+            "quota_priority": "digest",
+            "smtp_message_id": "<legacy@example.test>",
+            "user_id": str(self.user_id),
+            "stream_type": "daily_deadline",
+            "logical_key": delivery.logical_key,
+            "payload": {
+                "from": "noreply@example.test",
+                "to": ["user@example.test"],
+                "subject": "Legacy retry",
+                "html": "<p>Legacy retry</p>",
+                "text": "Legacy retry",
+            },
+            "unsubscribe_token_hash": None,
+        }
+        smtp_service = self.create_smtp_service()
+        encrypted_snapshot = smtp_service._retry_cipher().encrypt(
+            json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
+        ).decode("ascii")
+        delivery.status = "failed"
+        delivery.attempt_count = 1
+        delivery.first_attempt_at = now
+        delivery.next_attempt_at = now
+        delivery.retry_payload_encrypted = encrypted_snapshot
+        self.db.commit()
+
+        post = Mock()
+        with patch("app.email_service.runtime_environment", return_value="production"):
+            production_service = self.create_service(post)
+        with patch("app.email_service.smtplib.SMTP") as smtp_factory:
+            result = production_service.retry_delivery(
+                delivery.id,
+                now=now + timedelta(minutes=1),
+            )
+
+        self.db.refresh(delivery)
+        self.assertEqual(result.status, "outcome_unknown")
+        self.assertEqual(
+            result.error_code,
+            "smtp_provider_disabled_in_production",
+        )
+        self.assertEqual(delivery.status, "failed")
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertEqual(delivery.retry_payload_encrypted, encrypted_snapshot)
+        post.assert_not_called()
+        smtp_factory.assert_not_called()
 
     def test_missing_credentials_fail_before_claim_or_provider_request(self):
         post = Mock()
@@ -438,6 +1157,97 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs["json"], original_payload)
         self.assertEqual(delivery.attempt_count, 2)
 
+    def test_uncertain_retry_reuses_its_consumed_quota_reservation(self):
+        now = datetime(2030, 7, 10, 12, 0, tzinfo=timezone.utc)
+        post = Mock(
+            side_effect=[
+                requests.Timeout("provider response was uncertain"),
+                self.accepted_response("re_uncertain_retry"),
+            ],
+        )
+        service = self.create_service(post)
+
+        with patch("app.email_service._current_quota_time", return_value=now):
+            first = service.send_daily_deadline_digest(
+                self.user_id,
+                "user@example.test",
+                "daily:uncertain-quota-retry",
+                self.context,
+                [],
+                now=now,
+            )
+            delivery = self.db.query(EmailDigestDelivery).one()
+            retry = service.retry_delivery(delivery.id, now=first.retry_at)
+
+        self.assertEqual(first.status, "outcome_unknown")
+        self.assertEqual(retry.status, "sent")
+        self.assertEqual(post.call_count, 2)
+        daily_usage = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", now.date()),
+        )
+        self.assertEqual(daily_usage.used_count, 1)
+        self.assertEqual(daily_usage.digest_count, 1)
+        reservations = self.db.query(EmailResendQuotaReservation).all()
+        self.assertEqual(len(reservations), 1)
+        self.assertEqual(reservations[0].attempt_count, 1)
+        self.assertEqual(reservations[0].status, "consumed")
+
+    def test_legacy_encrypted_retry_without_quota_history_reserves_before_send(self):
+        now = datetime(2030, 7, 10, 12, 0, tzinfo=timezone.utc)
+        post = Mock(return_value=self.accepted_response("re_legacy_quota_retry"))
+        service = self.create_service(post)
+        logical_key = "transactional:legacy-quota-retry"
+        delivery = create_or_get_email_delivery(
+            self.db,
+            self.user_id,
+            "transactional",
+            logical_key,
+        )
+        snapshot = {
+            "version": 1,
+            "provider": "resend",
+            "quota_priority": "essential",
+            "smtp_message_id": None,
+            "user_id": str(self.user_id),
+            "stream_type": "transactional",
+            "logical_key": logical_key,
+            "payload": {
+                "from": self.sender,
+                "to": ["user@example.test"],
+                "subject": "Legacy retry",
+                "html": "<p>Legacy retry</p>",
+                "text": "Legacy retry",
+            },
+            "unsubscribe_token_hash": None,
+        }
+        delivery.status = "failed"
+        delivery.attempt_count = 1
+        delivery.first_attempt_at = now
+        delivery.next_attempt_at = now
+        delivery.retry_payload_encrypted = service._retry_cipher().encrypt(
+            json.dumps(snapshot, separators=(",", ":")).encode(),
+        ).decode("ascii")
+        self.db.commit()
+
+        with patch("app.email_service._current_quota_time", return_value=now):
+            result = service.retry_delivery(
+                delivery.id,
+                now=now + timedelta(seconds=30),
+            )
+
+        self.assertEqual(result.status, "sent")
+        self.assertEqual(post.call_count, 1)
+        daily_usage = self.db.get(
+            EmailResendQuotaUsage,
+            ("day", now.date()),
+        )
+        self.assertEqual(daily_usage.used_count, 1)
+        self.assertEqual(daily_usage.digest_count, 0)
+        reservation = self.db.query(EmailResendQuotaReservation).one()
+        self.assertEqual(reservation.attempt_count, 2)
+        self.assertEqual(reservation.status, "consumed")
+
     def test_rate_limit_is_retryable_and_permanent_rejection_is_not(self):
         rate_limited = Mock()
         rate_limited.status_code = 429
@@ -637,6 +1447,53 @@ class ResendEmailDeliveryServiceTests(unittest.TestCase):
         delivery = self.db.query(EmailDigestDelivery).one()
         self.assertEqual(delivery.status, "processing")
         self.assertIsNone(delivery.provider_message_id)
+
+    @patch(
+        "app.email_service.mark_email_delivery_sent",
+        side_effect=SQLAlchemyError("database failure"),
+    )
+    def test_smtp_acceptance_then_expired_lease_is_not_resent(self, _mark_sent):
+        service = self.create_smtp_service()
+        smtp = Mock()
+        smtp.send_message.return_value = {}
+        now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+        with patch("app.email_service.smtplib.SMTP", return_value=smtp):
+            with self.assertRaises(EmailDeliveryOutcomeUnknown):
+                service.send_daily_deadline_digest(
+                    self.user_id,
+                    "user@example.test",
+                    "daily:smtp-ledger-write-failure",
+                    self.context,
+                    [],
+                    now=now,
+                )
+
+        delivery = self.db.query(EmailDigestDelivery).one()
+        self.assertEqual(delivery.status, "processing")
+        smtp.send_message.assert_called_once()
+
+        delivery.claim_expires_at = now - timedelta(seconds=1)
+        self.db.commit()
+        summary = process_email_delivery_retries(
+            self.db,
+            email_service=service,
+            now=now + timedelta(minutes=6),
+            delivery_ids=[delivery.id],
+        )
+
+        self.assertEqual(summary.eligible_deliveries, 1)
+        self.assertEqual(summary.processed_deliveries, 1)
+        self.assertEqual(summary.outcome_unknown, 1)
+        self.assertEqual(delivery.status, "failed")
+        self.assertEqual(delivery.last_error_category, "unknown")
+        self.assertEqual(
+            delivery.last_error_code,
+            "smtp_expired_processing_outcome_unknown",
+        )
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertIsNone(delivery.retry_payload_encrypted)
+        smtp.send_message.assert_called_once()
 
     def test_duplicate_active_claim_does_not_send_twice(self):
         delivery = create_or_get_email_delivery(

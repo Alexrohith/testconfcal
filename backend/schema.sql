@@ -411,7 +411,7 @@ CREATE TABLE email_digest_deliveries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT ck_email_digest_deliveries_stream_type CHECK (
-        stream_type IN ('daily_deadline', 'weekly_new_conference')
+        stream_type IN ('daily_deadline', 'weekly_new_conference', 'transactional')
     ),
     CONSTRAINT ck_email_digest_deliveries_status CHECK (
         status IN ('pending', 'processing', 'sent', 'failed')
@@ -432,6 +432,41 @@ CREATE TABLE email_digest_deliveries (
 
 CREATE INDEX ix_email_digest_deliveries_status_retry
     ON email_digest_deliveries (status, next_attempt_at, claim_expires_at);
+
+CREATE TABLE email_resend_quota_usage (
+    period_type VARCHAR(8) NOT NULL
+        CHECK (period_type IN ('day', 'month')),
+    period_start DATE NOT NULL,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    digest_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (period_type, period_start),
+    CHECK (
+        used_count >= 0
+        AND digest_count >= 0
+        AND digest_count <= used_count
+    )
+);
+
+CREATE TABLE email_resend_quota_reservations (
+    id BIGSERIAL PRIMARY KEY,
+    delivery_id BIGINT NOT NULL
+        REFERENCES email_digest_deliveries(id)
+        ON DELETE CASCADE,
+    attempt_count INTEGER NOT NULL CHECK (attempt_count > 0),
+    period_day DATE NOT NULL,
+    period_month DATE NOT NULL,
+    priority VARCHAR(16) NOT NULL
+        CHECK (priority IN ('digest', 'essential')),
+    status VARCHAR(16) NOT NULL DEFAULT 'reserved'
+        CHECK (status IN ('reserved', 'consumed', 'released')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (delivery_id, attempt_count)
+);
+
+CREATE INDEX ix_email_resend_quota_reservations_day_status
+    ON email_resend_quota_reservations (period_day, status);
 
 CREATE TABLE email_unsubscribe_tokens (
     id BIGSERIAL PRIMARY KEY,
@@ -455,6 +490,8 @@ ALTER TABLE deadline_reminders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_email_preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_digest_deliveries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_resend_quota_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_resend_quota_reservations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_unsubscribe_tokens ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY deadline_reminders_select_own
@@ -518,6 +555,8 @@ REVOKE ALL ON TABLE deadline_reminders, user_notifications
     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE user_email_preferences, email_digest_deliveries
     FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE email_resend_quota_usage, email_resend_quota_reservations
+    FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE email_unsubscribe_tokens
     FROM PUBLIC, anon, authenticated;
 GRANT SELECT, DELETE ON TABLE deadline_reminders TO authenticated;
@@ -536,6 +575,8 @@ GRANT UPDATE (daily_deadline_digest_enabled, weekly_new_conference_digest_enable
 REVOKE ALL ON SEQUENCE deadline_reminders_id_seq FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE user_notifications_id_seq FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE email_digest_deliveries_id_seq FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON SEQUENCE email_resend_quota_reservations_id_seq
+    FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON SEQUENCE email_unsubscribe_tokens_id_seq FROM PUBLIC, anon, authenticated;
 GRANT USAGE, SELECT ON SEQUENCE deadline_reminders_id_seq TO authenticated;
 

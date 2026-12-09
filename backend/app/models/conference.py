@@ -114,7 +114,7 @@ class EmailDigestDelivery(Base):
     __tablename__ = "email_digest_deliveries"
     __table_args__ = (
         CheckConstraint(
-            "stream_type IN ('daily_deadline', 'weekly_new_conference')",
+            "stream_type IN ('daily_deadline', 'weekly_new_conference', 'transactional')",
             name="ck_email_digest_deliveries_stream_type",
         ),
         CheckConstraint(
@@ -175,6 +175,86 @@ class EmailDigestDelivery(Base):
     provider_message_id = Column(String(255))
     last_error_code = Column(String(100))
     last_error_category = Column(String(40))
+    created_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class EmailResendQuotaUsage(Base):
+    __tablename__ = "email_resend_quota_usage"
+    __table_args__ = (
+        CheckConstraint(
+            "period_type IN ('day', 'month')",
+            name="ck_email_resend_quota_usage_period_type",
+        ),
+        CheckConstraint(
+            "used_count >= 0 AND digest_count >= 0 AND digest_count <= used_count",
+            name="ck_email_resend_quota_usage_counts",
+        ),
+    )
+
+    period_type = Column(String(8), primary_key=True)
+    period_start = Column(Date, primary_key=True)
+    used_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    digest_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=text("CURRENT_TIMESTAMP"),
+    )
+
+
+class EmailResendQuotaReservation(Base):
+    __tablename__ = "email_resend_quota_reservations"
+    __table_args__ = (
+        CheckConstraint(
+            "attempt_count > 0",
+            name="ck_email_resend_quota_reservations_attempt_count",
+        ),
+        CheckConstraint(
+            "priority IN ('digest', 'essential')",
+            name="ck_email_resend_quota_reservations_priority",
+        ),
+        CheckConstraint(
+            "status IN ('reserved', 'consumed', 'released')",
+            name="ck_email_resend_quota_reservations_status",
+        ),
+        UniqueConstraint(
+            "delivery_id",
+            "attempt_count",
+            name="uq_email_resend_quota_reservations_delivery_attempt",
+        ),
+        Index(
+            "ix_email_resend_quota_reservations_day_status",
+            "period_day",
+            "status",
+        ),
+    )
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    delivery_id = Column(
+        BigInteger,
+        ForeignKey("email_digest_deliveries.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    attempt_count = Column(Integer, nullable=False)
+    period_day = Column(Date, nullable=False)
+    period_month = Column(Date, nullable=False)
+    priority = Column(String(16), nullable=False)
+    status = Column(String(16), nullable=False, default="reserved", server_default=text("'reserved'"))
     created_at = Column(
         DateTime(timezone=True),
         nullable=False,
