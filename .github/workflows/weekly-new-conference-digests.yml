@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   send-digest:
-    if: ${{ vars.ENABLE_EMAIL_DIGESTS == 'true' }}
+    if: ${{ vars.ENABLE_WEEKLY_EMAIL_DIGESTS == 'true' }}
     name: Send weekly new-conference digest
     runs-on: ubuntu-latest
     timeout-minutes: 30
