@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   send-digests:
-    if: ${{ vars.ENABLE_EMAIL_DIGESTS == 'true' }}
+    if: ${{ vars.ENABLE_DAILY_EMAIL_DIGESTS == 'true' }}
     name: Send daily deadline digests
     runs-on: ubuntu-latest
     timeout-minutes: 30
